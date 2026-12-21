@@ -208,7 +208,7 @@ fun RoutesScreen(
             onDismissRequest = { routePendingDelete = null },
             containerColor = SurfaceDark,
             title = { Text("מחיקת מסלול", fontWeight = FontWeight.Bold) },
-            text = { Text("למחוק את המסלול "${target.name}"? הפעולה אינה ניתנת לביטול.") },
+            text = { Text("למחוק את המסלול \"${target.name}\"? הפעולה אינה ניתנת לביטול.") },
             confirmButton = {
                 Button(
                     onClick = {
