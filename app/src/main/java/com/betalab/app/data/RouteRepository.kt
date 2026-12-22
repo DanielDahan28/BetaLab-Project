@@ -64,6 +64,12 @@ class RouteRepository(private val context: Context) {
         return json.encodeToString(database)
     }
 
+    fun parseJsonBackup(rawText: String): BetaLabDatabase? {
+        return runCatching {
+            json.decodeFromString<BetaLabDatabase>(rawText.trim())
+        }.getOrNull()
+    }
+
     fun copyMediaToInternal(sourceUri: Uri, prefix: String, ext: String): String? {
         return runCatching {
             val input = context.contentResolver.openInputStream(sourceUri) ?: return@runCatching null

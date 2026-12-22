@@ -52,7 +52,8 @@ fun RoutesScreen(
         status: RouteStatus,
         notes: String,
         imageUri: Uri?,
-        videoUri: Uri?
+        videoUri: Uri?,
+        flashAllHoldsMode: Boolean
     ) -> Unit,
     onDeleteRoute: (String) -> Unit
 ) {
@@ -196,8 +197,8 @@ fun RoutesScreen(
     if (showAddDialog) {
         AddRouteDialog(
             onDismiss = { showAddDialog = false },
-            onConfirm = { name, location, grade, angle, date, status, notes, img, vid ->
-                onAddRoute(name, location, grade, angle, date, status, notes, img, vid)
+            onConfirm = { name, location, grade, angle, date, status, notes, img, vid, flashAllHolds ->
+                onAddRoute(name, location, grade, angle, date, status, notes, img, vid, flashAllHolds)
                 showAddDialog = false
             }
         )
@@ -402,7 +403,8 @@ private fun AddRouteDialog(
         status: RouteStatus,
         notes: String,
         imageUri: Uri?,
-        videoUri: Uri?
+        videoUri: Uri?,
+        flashAllHoldsMode: Boolean
     ) -> Unit
 ) {
     var name by remember { mutableStateOf("") }
@@ -413,6 +415,7 @@ private fun AddRouteDialog(
     var notes by remember { mutableStateOf("") }
     var pickedImage by remember { mutableStateOf<Uri?>(null) }
     var pickedVideo by remember { mutableStateOf<Uri?>(null) }
+    var flashAllHoldsMode by remember { mutableStateOf(false) }
     val today = remember { LocalDate.now().toString() }
 
     val imagePicker = rememberLauncherForActivityResult(
@@ -503,6 +506,41 @@ private fun AddRouteDialog(
                     }
                 }
 
+                // Opt-in Flash All-Holds mode (explicitly OFF by default)
+                if (pickedImage != null) {
+                    Surface(
+                        color = SurfaceElevated,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { flashAllHoldsMode = !flashAllHoldsMode }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Checkbox(
+                                checked = flashAllHoldsMode,
+                                onCheckedChange = { flashAllHoldsMode = it }
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    "העלאת Flash — זהה כל האחיזות בקיר",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (flashAllHoldsMode) AccentCyan else TextPrimary
+                                )
+                                Text(
+                                    "לא ברירת מחדל: מאפשר לבחור ידנית אחיזות מתוך כלל האחיזות בקיר",
+                                    fontSize = 11.sp,
+                                    color = TextSecondary
+                                )
+                            }
+                        }
+                    }
+                }
+
                 OutlinedTextField(
                     value = notes,
                     onValueChange = { notes = it },
@@ -515,7 +553,7 @@ private fun AddRouteDialog(
         confirmButton = {
             Button(
                 onClick = {
-                    onConfirm(name, location, grade, angle.toInt(), today, status, notes, pickedImage, pickedVideo)
+                    onConfirm(name, location, grade, angle.toInt(), today, status, notes, pickedImage, pickedVideo, flashAllHoldsMode)
                 },
                 colors = ButtonDefaults.buttonColors(containerColor = AccentOrange)
             ) {

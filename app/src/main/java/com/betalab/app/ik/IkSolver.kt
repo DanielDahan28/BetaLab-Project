@@ -20,6 +20,8 @@ data class LimbSolution(
 )
 
 data class SkeletonSolution(
+    val climberHeightPx: Float,
+    val headRadiusPx: Float,
     val head: Offset,
     val neck: Offset,
     val leftShoulder: Offset,
@@ -67,10 +69,6 @@ object IkSolver {
         )
     }
 
-    /**
-     * Solves 2-bone analytical Inverse Kinematics on a 2D canvas.
-     * bendDirection: +1f or -1f controls elbow/knee bend orientation.
-     */
     fun solveTwoBone(
         root: Offset,
         target: Offset,
@@ -84,7 +82,7 @@ object IkSolver {
         val maxLen = (len1 + len2) * 0.995f
         val minLen = abs(len1 - len2) + 2f
         val dist = rawDist.coerceIn(minLen, maxLen)
-        val extensionRatio = rawDist / (len1 + len2)
+        val extensionRatio = rawDist / (len1 + len2).coerceAtLeast(1f)
 
         val baseAngle = atan2(dy, dx)
         val cosAngle = ((len1 * len1 + dist * dist - len2 * len2) / (2f * len1 * dist))
@@ -110,22 +108,37 @@ object IkSolver {
         )
     }
 
+    /**
+     * Solves 2-bone analytical IK scaled accurately to the real-world wall height in the photo.
+     * - estimatedWallHeightM: real-world vertical height covered by the full photo (meters)
+     * - mannequinScale: manual fine-tune multiplier (default 1.0f)
+     */
     fun solveSkeleton(
         pose: PoseFrame,
         profile: ClimberProfile,
         canvasWidth: Float,
-        canvasHeight: Float
+        canvasHeight: Float,
+        estimatedWallHeightM: Float = 4.2f,
+        mannequinScale: Float = 1.0f
     ): SkeletonSolution {
-        val scaleBase = minOf(canvasWidth, canvasHeight) * (profile.heightCm / 176f)
+        val safeWallM = estimatedWallHeightM.coerceIn(1.8f, 8.0f)
+        val climberHeightM = (profile.heightCm / 100f).coerceIn(1.35f, 2.15f)
+        val heightFraction = (climberHeightM / safeWallM) * mannequinScale.coerceIn(0.35f, 2.5f)
+        val climberHeightPx = (canvasHeight * heightFraction)
+            .coerceIn(canvasHeight * 0.14f, canvasHeight * 0.96f)
+
         val apeFactor = 1f + (profile.apeIndexCm * 0.008f)
 
-        val torsoLen = scaleBase * 0.25f
-        val shoulderHalf = scaleBase * 0.095f
-        val hipHalf = scaleBase * 0.065f
-        val upperArm = scaleBase * 0.145f * apeFactor
-        val forearm = scaleBase * 0.135f * apeFactor
-        val thigh = scaleBase * 0.195f
-        val shin = scaleBase * 0.185f
+        // Realistic human anthropometric ratios relative to total standing height H:
+        // head top -> neck (~0.15 H), torso (~0.30 H), thigh (~0.245 H), shin+foot (~0.255 H)
+        val torsoLen = climberHeightPx * 0.30f
+        val shoulderHalf = climberHeightPx * 0.112f
+        val hipHalf = climberHeightPx * 0.076f
+        val upperArm = climberHeightPx * 0.175f * apeFactor
+        val forearm = climberHeightPx * 0.165f * apeFactor
+        val thigh = climberHeightPx * 0.245f
+        val shin = climberHeightPx * 0.235f
+        val headRadiusPx = (climberHeightPx * 0.056f).coerceIn(7f, 30f)
 
         val hip = Offset(pose.hip.x * canvasWidth, pose.hip.y * canvasHeight)
         val lhTarget = Offset(pose.leftHand.x * canvasWidth, pose.leftHand.y * canvasHeight)
@@ -133,14 +146,13 @@ object IkSolver {
         val lfTarget = Offset(pose.leftFoot.x * canvasWidth, pose.leftFoot.y * canvasHeight)
         val rfTarget = Offset(pose.rightFoot.x * canvasWidth, pose.rightFoot.y * canvasHeight)
 
-        // Slight natural torso lean toward the midpoint of hands
         val handsMidX = (lhTarget.x + rhTarget.x) * 0.5f
         val leanX = ((handsMidX - hip.x) * 0.22f).coerceIn(-torsoLen * 0.45f, torsoLen * 0.45f)
         val neck = Offset(hip.x + leanX, hip.y - torsoLen)
-        val head = Offset(neck.x + leanX * 0.18f, neck.y - scaleBase * 0.065f)
+        val head = Offset(neck.x + leanX * 0.16f, neck.y - headRadiusPx * 1.45f)
 
-        val leftShoulder = Offset(neck.x - shoulderHalf, neck.y + scaleBase * 0.015f)
-        val rightShoulder = Offset(neck.x + shoulderHalf, neck.y + scaleBase * 0.015f)
+        val leftShoulder = Offset(neck.x - shoulderHalf, neck.y + climberHeightPx * 0.018f)
+        val rightShoulder = Offset(neck.x + shoulderHalf, neck.y + climberHeightPx * 0.018f)
         val leftHipJoint = Offset(hip.x - hipHalf, hip.y)
         val rightHipJoint = Offset(hip.x + hipHalf, hip.y)
 
@@ -149,7 +161,6 @@ object IkSolver {
         val leftLeg = solveTwoBone(leftHipJoint, lfTarget, thigh, shin, bendDirection = 1f)
         val rightLeg = solveTwoBone(rightHipJoint, rfTarget, thigh, shin, bendDirection = -1f)
 
-        // Weighted Center of Mass estimate
         val torsoCenter = Offset((hip.x + neck.x) * 0.5f, (hip.y + neck.y) * 0.5f)
         val comX = torsoCenter.x * 0.52f +
             head.x * 0.08f +
@@ -161,8 +172,9 @@ object IkSolver {
             (leftLeg.mid.y + rightLeg.mid.y) * 0.15f
         val com = Offset(comX, comY)
 
-        val minFootX = minOf(leftLeg.end.x, rightLeg.end.x) - scaleBase * 0.06f
-        val maxFootX = maxOf(leftLeg.end.x, rightLeg.end.x) + scaleBase * 0.06f
+        val footPad = climberHeightPx * 0.08f
+        val minFootX = minOf(leftLeg.end.x, rightLeg.end.x) - footPad
+        val maxFootX = maxOf(leftLeg.end.x, rightLeg.end.x) + footPad
         val isBalanced = com.x in minFootX..maxFootX
 
         val maxExt = maxOf(
@@ -173,6 +185,8 @@ object IkSolver {
         )
 
         return SkeletonSolution(
+            climberHeightPx = climberHeightPx,
+            headRadiusPx = headRadiusPx,
             head = head,
             neck = neck,
             leftShoulder = leftShoulder,

@@ -11,8 +11,8 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.drag
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.drag
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -52,16 +52,18 @@ import androidx.media3.ui.PlayerView
 import com.betalab.app.ik.IkSolver
 import com.betalab.app.ik.LimbSolution
 import com.betalab.app.model.*
+import com.betalab.app.ui.components.drawSelectableWallOverlay
 import com.betalab.app.ui.components.drawWallWithHighlightedHolds
 import com.betalab.app.ui.components.isPointInContour
 import com.betalab.app.ui.components.parseHoldColor
 import com.betalab.app.ui.theme.*
 import com.betalab.app.viewmodel.DetectionUiState
+import com.betalab.app.viewmodel.ScanPickerMode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
-import kotlin.math.hypot
 import java.util.Locale
+import kotlin.math.hypot
 import kotlin.math.round
 
 @Composable
@@ -70,16 +72,23 @@ fun SimulationScreen(
     profile: ClimberProfile,
     detectionState: DetectionUiState,
     loadWallBitmap: (String) -> Bitmap?,
-    onAddHoldSmart: (routeId: String, x: Float, y: Float, onResult: (Hold?) -> Unit) -> Unit,
+    onAddHoldSmart: (routeId: String, x: Float, y: Float, featureMode: Boolean, onResult: (Hold?) -> Unit) -> Unit,
     onUpdateHold: (routeId: String, Hold) -> Unit,
     onDeleteHold: (routeId: String, holdId: String) -> Unit,
     onUpdatePoseFrame: (routeId: String, frameIndex: Int, PoseFrame) -> Unit,
     onAddPoseFrame: (routeId: String, PoseFrame) -> Unit,
     onDeletePoseFrame: (routeId: String, frameIndex: Int) -> Unit,
+    onUpdateMannequinScale: (routeId: String, Float) -> Unit,
+    onRecalibrateMannequin: (routeId: String, onDone: (String) -> Unit) -> Unit,
     onAttachImage: (routeId: String, Uri) -> Unit,
     onAttachVideo: (routeId: String, Uri) -> Unit,
     onScanRoutes: (routeId: String, imageUri: String) -> Unit,
-    onApplyDetectedCandidate: (routeId: String, DetectedRouteCandidate) -> Unit,
+    onScanWallFeatures: (routeId: String, imageUri: String) -> Unit,
+    onScanFlashAllHolds: (routeId: String, imageUri: String) -> Unit,
+    onDetectFeatureAtPointForPicker: (imageUri: String, x: Float, y: Float, onResult: (Hold?) -> Unit) -> Unit,
+    onApplyDetectedCandidate: (routeId: String, DetectedRouteCandidate, List<Hold>) -> Unit,
+    onApplySelectedFeatures: (routeId: String, List<Hold>) -> Unit,
+    onApplyFlashSelectedHolds: (routeId: String, List<Hold>) -> Unit,
     onDismissDetectionPicker: () -> Unit,
     onExtractVideoFrame: (routeId: String, videoUri: String, posMs: Long, onResult: (Boolean) -> Unit) -> Unit
 ) {
@@ -90,7 +99,6 @@ fun SimulationScreen(
         return
     }
 
-    // Load actual EXIF-corrected wall bitmap once per imageUri for pixel-exact grayscale/pop-out rendering
     val wallImageBitmap by produceState<ImageBitmap?>(initialValue = null, key1 = route.imageUri) {
         val uri = route.imageUri
         value = if (uri != null) {
@@ -174,11 +182,13 @@ fun SimulationScreen(
                 isScanning = detectionState.isScanning && detectionState.routeId == route.id,
                 onToggleSpotlight = { spotlightMode = !spotlightMode },
                 onChangeDimFactor = { bgDimFactor = it },
-                onAddHoldSmart = { x, y, cb -> onAddHoldSmart(route.id, x, y, cb) },
+                onAddHoldSmart = { x, y, featMode, cb -> onAddHoldSmart(route.id, x, y, featMode, cb) },
                 onUpdateHold = { onUpdateHold(route.id, it) },
                 onDeleteHold = { onDeleteHold(route.id, it) },
                 onAttachImage = { onAttachImage(route.id, it) },
-                onScanRoutes = { uri -> onScanRoutes(route.id, uri) }
+                onScanRoutes = { uri -> onScanRoutes(route.id, uri) },
+                onScanFeatures = { uri -> onScanWallFeatures(route.id, uri) },
+                onScanFlashAll = { uri -> onScanFlashAllHolds(route.id, uri) }
             )
             1 -> MannequinPoseTab(
                 route = route,
@@ -188,7 +198,9 @@ fun SimulationScreen(
                 profile = profile,
                 onUpdatePoseFrame = { idx, pf -> onUpdatePoseFrame(route.id, idx, pf) },
                 onAddPoseFrame = { pf -> onAddPoseFrame(route.id, pf) },
-                onDeletePoseFrame = { idx -> onDeletePoseFrame(route.id, idx) }
+                onDeletePoseFrame = { idx -> onDeletePoseFrame(route.id, idx) },
+                onUpdateMannequinScale = { scale -> onUpdateMannequinScale(route.id, scale) },
+                onRecalibrate = { cb -> onRecalibrateMannequin(route.id, cb) }
             )
             2 -> VideoAnalysisTab(
                 route = route,
@@ -208,45 +220,97 @@ fun SimulationScreen(
         AlertDialog(
             onDismissRequest = {},
             containerColor = SurfaceDark,
-            title = { Text("מזהה מסלולים בתמונה...", fontWeight = FontWeight.Bold) },
+            title = { Text("מנתח את התמונה...", fontWeight = FontWeight.Bold) },
             text = {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
                     CircularProgressIndicator(color = AccentOrange, modifier = Modifier.size(28.dp))
-                    Text("מפריד צבעי אחיזות ומחלץ קווי מתאר אמיתיים...", color = TextSecondary, fontSize = 13.sp)
+                    Text(
+                        detectionState.scanningMessage.ifBlank { "מזהה אחיזות וקווי מתאר אמיתיים..." },
+                        color = TextSecondary,
+                        fontSize = 13.sp
+                    )
                 }
             },
             confirmButton = {}
         )
     }
 
-    // Multi-route selection dialog with LIVE grayscale + real-contour preview
-    if (detectionState.showPicker && detectionState.routeId == route.id) {
-        DetectedRoutesPickerDialog(
-            wallImageBitmap = wallImageBitmap,
-            candidates = detectionState.candidates,
-            errorMessage = detectionState.errorMessage,
-            onDismiss = onDismissDetectionPicker,
-            onSelectCandidate = { cand ->
-                spotlightMode = true
-                onApplyDetectedCandidate(route.id, cand)
+    // Mode-specific picker dialogs
+    if (detectionState.routeId == route.id && !detectionState.isScanning) {
+        when (detectionState.pickerMode) {
+            ScanPickerMode.COLOR_ROUTES -> {
+                DetectedRoutesPickerDialog(
+                    wallImageBitmap = wallImageBitmap,
+                    candidates = detectionState.candidates,
+                    detectedFeatures = detectionState.detectedFeatures,
+                    scaleHint = detectionState.scaleEstimate?.clueSummaryHe,
+                    errorMessage = detectionState.errorMessage,
+                    onDismiss = onDismissDetectionPicker,
+                    onSwitchToFlashMode = {
+                        route.imageUri?.let { onScanFlashAllHolds(route.id, it) }
+                    },
+                    onSelectCandidate = { cand, extraFeats ->
+                        spotlightMode = true
+                        onApplyDetectedCandidate(route.id, cand, extraFeats)
+                    }
+                )
             }
-        )
+            ScanPickerMode.WALL_FEATURES -> {
+                FeaturesPickerDialog(
+                    wallImageBitmap = wallImageBitmap,
+                    existingHolds = route.holds,
+                    detectedFeatures = detectionState.detectedFeatures,
+                    errorMessage = detectionState.errorMessage,
+                    onTapDetectFeature = { nx, ny, cb ->
+                        val uri = route.imageUri
+                        if (uri != null) {
+                            onDetectFeatureAtPointForPicker(uri, nx, ny, cb)
+                        } else cb(null)
+                    },
+                    onDismiss = onDismissDetectionPicker,
+                    onConfirm = { chosen ->
+                        spotlightMode = true
+                        onApplySelectedFeatures(route.id, chosen)
+                    }
+                )
+            }
+            ScanPickerMode.FLASH_ALL_HOLDS -> {
+                FlashAllHoldsPickerDialog(
+                    wallImageBitmap = wallImageBitmap,
+                    allDetectedHolds = detectionState.allWallHolds,
+                    errorMessage = detectionState.errorMessage,
+                    onDismiss = onDismissDetectionPicker,
+                    onConfirm = { chosen ->
+                        spotlightMode = true
+                        onApplyFlashSelectedHolds(route.id, chosen)
+                    }
+                )
+            }
+            ScanPickerMode.NONE -> Unit
+        }
     }
 }
 
+// =====================================================================
+// DIALOG 1: COLOR-GROUPED ROUTES PICKER (Default) + Optional Features Toggle
+// =====================================================================
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun DetectedRoutesPickerDialog(
     wallImageBitmap: ImageBitmap?,
     candidates: List<DetectedRouteCandidate>,
+    detectedFeatures: List<Hold>,
+    scaleHint: String?,
     errorMessage: String?,
     onDismiss: () -> Unit,
-    onSelectCandidate: (DetectedRouteCandidate) -> Unit
+    onSwitchToFlashMode: () -> Unit,
+    onSelectCandidate: (DetectedRouteCandidate, List<Hold>) -> Unit
 ) {
     var selectedIdx by remember(candidates) { mutableIntStateOf(0) }
+    var includeDetectedFeatures by remember(candidates) { mutableStateOf(false) }
     val activeCandidate = candidates.getOrNull(selectedIdx)
     val previewAspect = remember(wallImageBitmap) {
         if (wallImageBitmap != null && wallImageBitmap.height > 0) {
@@ -287,6 +351,14 @@ private fun DetectedRoutesPickerDialog(
                         color = TextSecondary,
                         fontSize = 13.sp
                     )
+                    OutlinedButton(
+                        onClick = onSwitchToFlashMode,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Rounded.FlashOn, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("נסה מצב Flash (כל האחיזות בקיר)", fontSize = 12.sp)
+                    }
                 } else {
                     Text(
                         "בחר את צבע המסלול הרלוונטי — האחיזות האמיתיות שלו יודגשו על רקע אפור:",
@@ -294,7 +366,6 @@ private fun DetectedRoutesPickerDialog(
                         fontSize = 12.sp
                     )
 
-                    // Candidate route chips (Red, Blue, Green, etc.)
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -326,37 +397,75 @@ private fun DetectedRoutesPickerDialog(
                         }
                     }
 
-                    // Live real-shape spotlight preview (preserves real photo aspect without stretching)
+                    // Optional wall features checkbox (off by default — add only if needed)
+                    if (detectedFeatures.isNotEmpty()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(SurfaceElevated)
+                                .clickable { includeDetectedFeatures = !includeDetectedFeatures }
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Checkbox(
+                                checked = includeDetectedFeatures,
+                                onCheckedChange = { includeDetectedFeatures = it }
+                            )
+                            Text(
+                                "צרף גם ${detectedFeatures.size} פיצ׳רים (ווליומים) שזוהו",
+                                fontSize = 12.sp,
+                                color = TextPrimary
+                            )
+                        }
+                    }
+
                     if (activeCandidate != null) {
+                        val previewHolds = if (includeDetectedFeatures) {
+                            activeCandidate.holds + detectedFeatures
+                        } else {
+                            activeCandidate.holds
+                        }
                         Box(
                             modifier = Modifier.fillMaxWidth(),
                             contentAlignment = Alignment.Center
                         ) {
-                        Box(
-                            modifier = Modifier
-                                .heightIn(max = 310.dp)
-                                .aspectRatio(previewAspect)
-                                .clip(RoundedCornerShape(14.dp))
-                                .border(1.5.dp, parseHoldColor(activeCandidate.colorHex), RoundedCornerShape(14.dp))
-                        ) {
-                            Canvas(modifier = Modifier.fillMaxSize()) {
-                                drawWallWithHighlightedHolds(
-                                    wallBitmap = wallImageBitmap,
-                                    holds = activeCandidate.holds,
-                                    selectedHoldId = null,
-                                    spotlightMode = true,
-                                    showStepBadges = true,
-                                    bgDimFactor = 0.42f
-                                )
+                            Box(
+                                modifier = Modifier
+                                    .heightIn(max = 290.dp)
+                                    .aspectRatio(previewAspect)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .border(1.5.dp, parseHoldColor(activeCandidate.colorHex), RoundedCornerShape(14.dp))
+                            ) {
+                                Canvas(modifier = Modifier.fillMaxSize()) {
+                                    drawWallWithHighlightedHolds(
+                                        wallBitmap = wallImageBitmap,
+                                        holds = previewHolds,
+                                        selectedHoldId = null,
+                                        spotlightMode = true,
+                                        showStepBadges = true,
+                                        bgDimFactor = 0.42f
+                                    )
+                                }
                             }
                         }
+
+                        if (!scaleHint.isNullOrBlank()) {
+                            Text(
+                                "כיול דמות: $scaleHint",
+                                color = AccentCyan,
+                                fontSize = 11.sp
+                            )
                         }
 
-                        Text(
-                            "טיפ: לאחר האישור אפשר להוסיף אחיזה שהתפספסה (כולל שחור/לבן) בלחיצה ארוכה עם מטה הקסם, או למחוק אחיזה מיותרת.",
-                            color = TextSecondary,
-                            fontSize = 11.sp
-                        )
+                        TextButton(
+                            onClick = onSwitchToFlashMode,
+                            modifier = Modifier.align(Alignment.CenterHorizontally)
+                        ) {
+                            Icon(Icons.Rounded.FlashOn, contentDescription = null, modifier = Modifier.size(15.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("או עבור לבחירה ידנית (מצב Flash)", fontSize = 12.sp)
+                        }
                     }
                 }
             }
@@ -364,7 +473,12 @@ private fun DetectedRoutesPickerDialog(
         confirmButton = {
             if (activeCandidate != null) {
                 Button(
-                    onClick = { onSelectCandidate(activeCandidate) },
+                    onClick = {
+                        onSelectCandidate(
+                            activeCandidate,
+                            if (includeDetectedFeatures) detectedFeatures else emptyList()
+                        )
+                    },
                     colors = ButtonDefaults.buttonColors(containerColor = AccentOrange)
                 ) {
                     Text(
@@ -384,7 +498,326 @@ private fun DetectedRoutesPickerDialog(
 }
 
 // =====================================================================
-// SUB-TAB 1: REAL-SHAPE SPOTLIGHT HOLDS & NOTES
+// DIALOG 2: WALL FEATURES / VOLUMES PICKER (On-Demand)
+// =====================================================================
+@Composable
+private fun FeaturesPickerDialog(
+    wallImageBitmap: ImageBitmap?,
+    existingHolds: List<Hold>,
+    detectedFeatures: List<Hold>,
+    errorMessage: String?,
+    onTapDetectFeature: (Float, Float, (Hold?) -> Unit) -> Unit,
+    onDismiss: () -> Unit,
+    onConfirm: (List<Hold>) -> Unit
+) {
+    val context = LocalContext.current
+    val density = LocalDensity.current
+    val hitRadiusPx = with(density) { 40.dp.toPx() }
+    var selectedOrder by remember { mutableStateOf(emptyList<String>()) }
+    var canvasSize by remember { mutableStateOf(IntSize.Zero) }
+    val currentFeatures by rememberUpdatedState(detectedFeatures)
+
+    val previewAspect = remember(wallImageBitmap) {
+        if (wallImageBitmap != null && wallImageBitmap.height > 0) {
+            (wallImageBitmap.width.toFloat() / wallImageBitmap.height.toFloat()).coerceIn(0.45f, 2.0f)
+        } else 0.75f
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = SurfaceDark,
+        title = {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(Icons.Rounded.ChangeHistory, contentDescription = null, tint = AccentAmber)
+                Text("בחירת פיצ׳רים (ווליומים)", fontWeight = FontWeight.Bold, fontSize = 17.sp)
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    if (detectedFeatures.isNotEmpty()) {
+                        "זוהו ${detectedFeatures.size} פיצ׳רים. לחץ על פיצ׳ר מסומן כדי לבחור/לבטל, או לחיצה ארוכה על פיצ׳ר אחר בקיר כדי לזהות גם אותו:"
+                    } else {
+                        errorMessage ?: "לחץ על פיצ׳ר (ווליום עץ/קיר) בתמונה כדי לזהות ולהבליט אותו:"
+                    },
+                    color = TextSecondary,
+                    fontSize = 12.sp
+                )
+
+                Box(
+                    modifier = Modifier.fillMaxWidth(),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .heightIn(max = 320.dp)
+                            .aspectRatio(previewAspect)
+                            .clip(RoundedCornerShape(14.dp))
+                            .border(1.5.dp, AccentAmber, RoundedCornerShape(14.dp))
+                            .onSizeChanged { canvasSize = it }
+                            .pointerInput(Unit) {
+                                detectTapGestures(
+                                    onTap = { tap ->
+                                        if (canvasSize.width == 0 || canvasSize.height == 0) return@detectTapGestures
+                                        val nx = tap.x / canvasSize.width
+                                        val ny = tap.y / canvasSize.height
+                                        val hit = currentFeatures.firstOrNull { f ->
+                                            f.contour.size >= 3 && isPointInContour(nx, ny, f.contour)
+                                        } ?: currentFeatures.minByOrNull { f ->
+                                            hypot((f.x - nx) * canvasSize.width, (f.y - ny) * canvasSize.height)
+                                        }?.takeIf { f ->
+                                            hypot((f.x - nx) * canvasSize.width, (f.y - ny) * canvasSize.height) < hitRadiusPx
+                                        }
+                                        if (hit != null) {
+                                            selectedOrder = if (hit.id in selectedOrder) selectedOrder - hit.id else selectedOrder + hit.id
+                                        } else {
+                                            // Tap on an undetected feature -> segment it right here!
+                                            onTapDetectFeature(nx, ny) { added ->
+                                                if (added != null) {
+                                                    selectedOrder = selectedOrder + added.id
+                                                } else {
+                                                    Toast.makeText(
+                                                        context,
+                                                        "לא זוהה פיצ׳ר ברור בנקודה זו — נסה במרכז הווליום",
+                                                        Toast.LENGTH_SHORT
+                                                    ).show()
+                                                }
+                                            }
+                                        }
+                                    }
+                                )
+                            }
+                    ) {
+                        Canvas(modifier = Modifier.fillMaxSize()) {
+                            drawSelectableWallOverlay(
+                                wallBitmap = wallImageBitmap,
+                                existingHolds = existingHolds,
+                                candidateHolds = detectedFeatures,
+                                selectedOrder = selectedOrder
+                            )
+                        }
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        "נבחרו ${selectedOrder.size} פיצ׳רים",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = AccentAmber
+                    )
+                    if (detectedFeatures.isNotEmpty()) {
+                        TextButton(
+                            onClick = {
+                                selectedOrder = if (selectedOrder.size == detectedFeatures.size) {
+                                    emptyList()
+                                } else {
+                                    detectedFeatures.map { it.id }
+                                }
+                            }
+                        ) {
+                            Text(if (selectedOrder.size == detectedFeatures.size) "נקה הכל" else "בחר הכל", fontSize = 12.sp)
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { val map = detectedFeatures.associateBy { it.id }; onConfirm(selectedOrder.mapNotNull { map[it] }) },
+                enabled = selectedOrder.isNotEmpty(),
+                colors = ButtonDefaults.buttonColors(containerColor = AccentAmber)
+            ) {
+                Text(
+                    "הוסף (${selectedOrder.size}) למסלול",
+                    color = Color(0xFF1A0D06),
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("ביטול") }
+        }
+    )
+}
+
+// =====================================================================
+// DIALOG 3: FLASH MODE — ALL HOLDS ON WALL INTERACTIVE PICKER (Opt-In)
+// =====================================================================
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun FlashAllHoldsPickerDialog(
+    wallImageBitmap: ImageBitmap?,
+    allDetectedHolds: List<Hold>,
+    errorMessage: String?,
+    onDismiss: () -> Unit,
+    onConfirm: (List<Hold>) -> Unit
+) {
+    val density = LocalDensity.current
+    val hitRadiusPx = with(density) { 34.dp.toPx() }
+    var showFeatures by remember { mutableStateOf(true) }
+    var selectedOrder by remember(allDetectedHolds) { mutableStateOf(emptyList<String>()) }
+    var canvasSize by remember { mutableStateOf(IntSize.Zero) }
+
+    val visibleCandidates = remember(allDetectedHolds, showFeatures) {
+        if (showFeatures) allDetectedHolds else allDetectedHolds.filterNot { it.isWallFeature }
+    }
+    val currentVisible by rememberUpdatedState(visibleCandidates)
+    
+    val previewAspect = remember(wallImageBitmap) {
+        if (wallImageBitmap != null && wallImageBitmap.height > 0) {
+            (wallImageBitmap.width.toFloat() / wallImageBitmap.height.toFloat()).coerceIn(0.45f, 2.0f)
+        } else 0.75f
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = SurfaceDark,
+        title = {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(Icons.Rounded.FlashOn, contentDescription = null, tint = AccentCyan)
+                Text("מצב Flash — בחירת אחיזות מהקיר", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                if (allDetectedHolds.isEmpty()) {
+                    Text(
+                        errorMessage ?: "לא זוהו אחיזות בקיר.",
+                        color = TextSecondary,
+                        fontSize = 13.sp
+                    )
+                } else {
+                    Text(
+                        "זוהו ${visibleCandidates.size} אחיזות. לחץ על כל אחיזה ששייכת למסלול שלך לפי הסדר:",
+                        color = TextSecondary,
+                        fontSize = 12.sp
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        FilterChip(
+                            selected = showFeatures,
+                            onClick = { showFeatures = !showFeatures },
+                            label = { Text("הצג פיצ׳רים (ווליומים)", fontSize = 11.sp) }
+                        )
+                        if (selectedOrder.isNotEmpty()) {
+                            TextButton(onClick = { selectedOrder = emptyList() }) {
+                                Text("נקה (${selectedOrder.size})", fontSize = 12.sp, color = DangerRed)
+                            }
+                        }
+                    }
+
+                    Box(
+                        modifier = Modifier.fillMaxWidth(),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .heightIn(max = 330.dp)
+                                .aspectRatio(previewAspect)
+                                .clip(RoundedCornerShape(14.dp))
+                                .border(1.5.dp, AccentCyan, RoundedCornerShape(14.dp))
+                                .onSizeChanged { canvasSize = it }
+                                .pointerInput(Unit) {
+                                    detectTapGestures(
+                                        onTap = { tap ->
+                                            if (canvasSize.width == 0 || canvasSize.height == 0) return@detectTapGestures
+                                            val nx = tap.x / canvasSize.width
+                                            val ny = tap.y / canvasSize.height
+                                            // Prefer small plastic holds over large background volumes when overlapping
+                                            val contourHits = currentVisible.filter { h ->
+                                                h.contour.size >= 3 && isPointInContour(nx, ny, h.contour)
+                                            }
+                                            val hit = contourHits.firstOrNull { !it.isWallFeature }
+                                                ?: contourHits.firstOrNull()
+                                                ?: currentVisible.minByOrNull { h ->
+                                                    hypot((h.x - nx) * canvasSize.width, (h.y - ny) * canvasSize.height)
+                                                }?.takeIf { h ->
+                                                    hypot((h.x - nx) * canvasSize.width, (h.y - ny) * canvasSize.height) < hitRadiusPx
+                                                }
+
+                                            if (hit != null) {
+                                                selectedOrder = if (hit.id in selectedOrder) {
+                                                    selectedOrder - hit.id
+                                                } else {
+                                                    selectedOrder + hit.id
+                                                }
+                                            }
+                                        }
+                                    )
+                                }
+                        ) {
+                            Canvas(modifier = Modifier.fillMaxSize()) {
+                                drawSelectableWallOverlay(
+                                    wallBitmap = wallImageBitmap,
+                                    existingHolds = emptyList(),
+                                    candidateHolds = visibleCandidates,
+                                    selectedOrder = selectedOrder
+                                )
+                            }
+                        }
+                    }
+
+                    Text(
+                        "נבחרו ${selectedOrder.size} אחיזות מתוך ${visibleCandidates.size}",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = AccentCyan
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            if (allDetectedHolds.isNotEmpty()) {
+                Button(
+                    onClick = {
+                        val map = allDetectedHolds.associateBy { it.id }
+                        val ordered = selectedOrder.mapNotNull { map[it] }
+                        onConfirm(ordered)
+                    },
+                    enabled = selectedOrder.isNotEmpty(),
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentOrange)
+                ) {
+                    Text(
+                        "שמור (${selectedOrder.size} אחיזות)",
+                        color = Color(0xFF1A0D06),
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("ביטול") }
+        }
+    )
+}
+
+// =====================================================================
+// SUB-TAB 1: REAL-SHAPE SPOTLIGHT HOLDS, FEATURES & FLASH MODE
 // =====================================================================
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -396,17 +829,20 @@ private fun HoldsEditorTab(
     isScanning: Boolean,
     onToggleSpotlight: () -> Unit,
     onChangeDimFactor: (Float) -> Unit,
-    onAddHoldSmart: (Float, Float, (Hold?) -> Unit) -> Unit,
+    onAddHoldSmart: (Float, Float, Boolean, (Hold?) -> Unit) -> Unit,
     onUpdateHold: (Hold) -> Unit,
     onDeleteHold: (String) -> Unit,
     onAttachImage: (Uri) -> Unit,
-    onScanRoutes: (String) -> Unit
+    onScanRoutes: (String) -> Unit,
+    onScanFeatures: (String) -> Unit,
+    onScanFlashAll: (String) -> Unit
 ) {
     val context = LocalContext.current
     val density = LocalDensity.current
     val hitRadiusPx = with(density) { 34.dp.toPx() }
 
     var isEditMode by remember(route.id) { mutableStateOf(false) }
+    var featureWandMode by remember(route.id) { mutableStateOf(false) }
     var selectedHoldId by remember(route.id) { mutableStateOf<String?>(null) }
     var canvasSize by remember { mutableStateOf(IntSize.Zero) }
     var draggingHoldId by remember(route.id) { mutableStateOf<String?>(null) }
@@ -415,18 +851,16 @@ private fun HoldsEditorTab(
     val selectedHold = route.holds.firstOrNull { it.id == selectedHoldId }
     val currentHolds by rememberUpdatedState(route.holds)
     val currentEditMode by rememberUpdatedState(isEditMode)
+    val currentFeatureWand by rememberUpdatedState(featureWandMode)
 
     val imagePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri -> if (uri != null) onAttachImage(uri) }
 
-    // Match the canvas aspect ratio to the real uploaded photo so pixel contours align 1:1!
     val wallAspectRatio = remember(wallImageBitmap) {
         if (wallImageBitmap != null && wallImageBitmap.height > 0) {
             (wallImageBitmap.width.toFloat() / wallImageBitmap.height.toFloat()).coerceIn(0.45f, 1.8f)
-        } else {
-            0.75f
-        }
+        } else 0.75f
     }
 
     Column(
@@ -436,7 +870,7 @@ private fun HoldsEditorTab(
             .padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        // Action bar: Photo upload + Auto-Detect Routes
+        // Primary Action Bar: Photo + Auto-Detect Color Routes
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -477,7 +911,7 @@ private fun HoldsEditorTab(
             }
         }
 
-        // Mode & Spotlight chips
+        // Secondary Vision & Mode Chips (Features, Opt-in Flash All-Holds, Edit/Wand, Spotlight)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -485,9 +919,42 @@ private fun HoldsEditorTab(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
+            if (route.imageUri != null) {
+                AssistChip(
+                    onClick = { onScanFeatures(route.imageUri) },
+                    enabled = !isScanning,
+                    leadingIcon = {
+                        Icon(
+                            Icons.Rounded.ChangeHistory,
+                            contentDescription = null,
+                            tint = AccentAmber,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    },
+                    label = { Text("+ פיצ׳רים (ווליומים)", fontSize = 12.sp) }
+                )
+
+                AssistChip(
+                    onClick = { onScanFlashAll(route.imageUri) },
+                    enabled = !isScanning,
+                    leadingIcon = {
+                        Icon(
+                            Icons.Rounded.FlashOn,
+                            contentDescription = null,
+                            tint = AccentCyan,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    },
+                    label = { Text("מצב Flash (כל הקיר)", fontSize = 12.sp) }
+                )
+            }
+
             FilterChip(
                 selected = isEditMode,
-                onClick = { isEditMode = !isEditMode },
+                onClick = {
+                    isEditMode = !isEditMode
+                    if (!isEditMode) featureWandMode = false
+                },
                 leadingIcon = {
                     Icon(
                         if (isEditMode) Icons.Rounded.AutoFixHigh else Icons.Rounded.Visibility,
@@ -497,26 +964,35 @@ private fun HoldsEditorTab(
                 },
                 label = {
                     Text(
-                        if (isEditMode) "עריכה / מטה קסם פעיל" else "מצב צפייה (לחיצה ארוכה להוספה)",
+                        if (isEditMode) "עריכה / מטה קסם" else "מצב צפייה",
                         fontSize = 12.sp
                     )
                 }
             )
+
+            if (isEditMode && route.imageUri != null) {
+                FilterChip(
+                    selected = featureWandMode,
+                    onClick = { featureWandMode = !featureWandMode },
+                    label = {
+                        Text(
+                            if (featureWandMode) "סוג מטה: פיצ׳ר גדול" else "סוג מטה: אחיזה רגילה",
+                            fontSize = 12.sp
+                        )
+                    }
+                )
+            }
 
             if (route.imageUri != null) {
                 FilterChip(
                     selected = spotlightMode,
                     onClick = onToggleSpotlight,
                     leadingIcon = {
-                        Icon(
-                            Icons.Rounded.Contrast,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp)
-                        )
+                        Icon(Icons.Rounded.Contrast, contentDescription = null, modifier = Modifier.size(16.dp))
                     },
                     label = {
                         Text(
-                            if (spotlightMode) "הבלטה (רקע אפור)" else "תמונה רגילה",
+                            if (spotlightMode) "הבלטה (אפור)" else "תמונה רגילה",
                             fontSize = 12.sp
                         )
                     }
@@ -524,7 +1000,7 @@ private fun HoldsEditorTab(
             }
         }
 
-        // Interactive wall canvas with real-contour highlighting
+        // Interactive wall canvas
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -532,7 +1008,11 @@ private fun HoldsEditorTab(
                 .clip(RoundedCornerShape(16.dp))
                 .border(
                     width = if (isEditMode) 2.dp else 1.dp,
-                    color = if (isEditMode) AccentOrange else BorderSubtle,
+                    color = when {
+                        isEditMode && featureWandMode -> AccentAmber
+                        isEditMode -> AccentOrange
+                        else -> BorderSubtle
+                    },
                     shape = RoundedCornerShape(16.dp)
                 )
                 .onSizeChanged { canvasSize = it }
@@ -543,11 +1023,10 @@ private fun HoldsEditorTab(
                             val nx = tap.x / canvasSize.width
                             val ny = tap.y / canvasSize.height
 
-                            // 1. Prefer exact point-in-contour hit test for real-shape holds
-                            val contourHit = currentHolds.firstOrNull { h ->
+                            val contourHits = currentHolds.filter { h ->
                                 h.contour.size >= 3 && isPointInContour(nx, ny, h.contour)
                             }
-                            // 2. Fallback to nearest centroid within comfortable finger radius
+                            val contourHit = contourHits.firstOrNull { !it.isWallFeature } ?: contourHits.firstOrNull()
                             val hit = contourHit ?: currentHolds.minByOrNull { h ->
                                 hypot((h.x - nx) * canvasSize.width, (h.y - ny) * canvasSize.height)
                             }?.takeIf { h ->
@@ -557,7 +1036,7 @@ private fun HoldsEditorTab(
                             if (hit != null) {
                                 selectedHoldId = hit.id
                             } else if (currentEditMode) {
-                                onAddHoldSmart(nx, ny) { created ->
+                                onAddHoldSmart(nx, ny, currentFeatureWand) { created ->
                                     if (created != null) {
                                         selectedHoldId = created.id
                                     } else {
@@ -587,7 +1066,7 @@ private fun HoldsEditorTab(
                                 selectedHoldId = existing.id
                                 isEditMode = true
                             } else {
-                                onAddHoldSmart(nx, ny) { created ->
+                                onAddHoldSmart(nx, ny, currentFeatureWand) { created ->
                                     if (created != null) {
                                         selectedHoldId = created.id
                                         isEditMode = true
@@ -605,7 +1084,6 @@ private fun HoldsEditorTab(
                 }
                 .pointerInput(route.id, isEditMode) {
                     if (!isEditMode) return@pointerInput
-                    // Non-blocking gesture handler: only intercepts drags that start directly on a template hold
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
                         if (canvasSize.width == 0 || canvasSize.height == 0) return@awaitEachGesture
@@ -645,7 +1123,6 @@ private fun HoldsEditorTab(
             }
         }
 
-        // Background dim control when spotlight mode is active on a real photo
         if (route.imageUri != null && spotlightMode && route.holds.any { it.contour.size >= 3 }) {
             Row(
                 modifier = Modifier
@@ -685,14 +1162,16 @@ private fun HoldsEditorTab(
             ) {
                 Text(
                     text = when {
+                        route.imageUri != null && isEditMode && featureWandMode ->
+                            "מטה פיצ׳רים פעיל: לחץ במרכז ווליום/פיצ׳ר עץ בקיר כדי לחלץ ולהבליט אותו."
                         route.imageUri != null && isEditMode ->
-                            "מטה קסם פעיל: לחץ על כל אחיזה בקיר כדי לחלץ ולהבליט את הצורה האמיתית שלה, או לחץ על אחיזה קיימת לעריכה/מחיקה."
+                            "מטה קסם פעיל: לחץ על אחיזה כדי לחלץ את צורתה האמיתית, או בחר אחיזה קיימת לעריכה/מחיקה."
                         route.imageUri != null ->
-                            "מצב צפייה: לחץ על אחיזה מודגשת לקריאת הערת Beta. לחיצה ארוכה על אחיזה נוספת תבליט גם אותה בצורתה האמיתית."
+                            "מצב צפייה: לחץ על אחיזה להערת Beta. להוספת ווליומים לחץ על '+ פיצ׳רים', או לחיצה ארוכה להוספת אחיזה."
                         isEditMode ->
                             "מצב עריכה: לחץ על הקיר להוספת אחיזה, או גרור אחיזה קיימת להזזה."
                         else ->
-                            "העלה תמונת קיר כדי לזהות אוטומטית מסלולים לפי צבע ולהבליט את האחיזות בצורתן האמיתית."
+                            "העלה תמונת קיר לזיהוי אוטומטי של מסלולים ופיצ׳רים בצורתם האמיתית."
                     },
                     color = TextSecondary,
                     fontSize = 13.sp,
@@ -737,13 +1216,17 @@ private fun HoldDetailCard(
                         fontSize = 15.sp
                     )
                     Text(
-                        if (isRealContour) {
-                            "מתאר אמיתי מהתמונה (${hold.contour.size} נקודות)"
-                        } else {
-                            "קואורדינטות מנורמלות: X=${String.format(Locale.US, "%.2f", hold.x)}, Y=${String.format(Locale.US, "%.2f", hold.y)}"
+                        when {
+                            isRealContour && hold.isWallFeature -> "פיצ׳ר / ווליום קיר (${hold.contour.size} נקודות)"
+                            isRealContour -> "מתאר אמיתי מהתמונה (${hold.contour.size} נקודות)"
+                            else -> "קואורדינטות מנורמלות: X=${String.format(Locale.US, "%.2f", hold.x)}, Y=${String.format(Locale.US, "%.2f", hold.y)}"
                         },
                         fontSize = 11.sp,
-                        color = if (isRealContour) AccentCyan else TextSecondary
+                        color = when {
+                            hold.isWallFeature -> AccentAmber
+                            isRealContour -> AccentCyan
+                            else -> TextSecondary
+                        }
                     )
                 }
                 if (!isEditMode) {
@@ -801,7 +1284,9 @@ private fun HoldDetailCard(
                     HoldShape.entries.forEach { shape ->
                         FilterChip(
                             selected = hold.shape == shape,
-                            onClick = { onUpdate(hold.copy(shape = shape)) },
+                            onClick = {
+                                onUpdate(hold.copy(shape = shape, isWallFeature = shape == HoldShape.VOLUME))
+                            },
                             label = { Text(shape.labelHe, fontSize = 12.sp) }
                         )
                     }
@@ -848,7 +1333,6 @@ private fun HoldDetailCard(
                     }
                 }
 
-                // Template rotation & scale only apply to non-segmented fallback holds
                 if (!isRealContour) {
                     Text("סיבוב תבליט: ${hold.rotationDeg.toInt()}°", fontSize = 12.sp, color = TextSecondary)
                     Slider(
@@ -870,7 +1354,7 @@ private fun HoldDetailCard(
 }
 
 // =====================================================================
-// SUB-TAB 2: 2-BONE IK MANNEQUIN & CONTINUOUS POSE FRAME SLIDER
+// SUB-TAB 2: CONTEXT-CALIBRATED 2-BONE IK MANNEQUIN + SIZE CONTROLS
 // =====================================================================
 private enum class DragJoint { HIP, LEFT_HAND, RIGHT_HAND, LEFT_FOOT, RIGHT_FOOT }
 
@@ -883,8 +1367,11 @@ private fun MannequinPoseTab(
     profile: ClimberProfile,
     onUpdatePoseFrame: (Int, PoseFrame) -> Unit,
     onAddPoseFrame: (PoseFrame) -> Unit,
-    onDeletePoseFrame: (Int) -> Unit
+    onDeletePoseFrame: (Int) -> Unit,
+    onUpdateMannequinScale: (Float) -> Unit,
+    onRecalibrate: ((String) -> Unit) -> Unit
 ) {
+    val context = LocalContext.current
     val density = LocalDensity.current
     val jointHitRadiusPx = with(density) { 42.dp.toPx() }
     val scrollState = rememberScrollState()
@@ -900,11 +1387,11 @@ private fun MannequinPoseTab(
             PoseFrame(
                 id = "default_pf",
                 label = "פריים 1",
-                hip = NormPoint(0.50f, 0.68f),
-                leftHand = NormPoint(0.36f, 0.48f),
-                rightHand = NormPoint(0.64f, 0.48f),
-                leftFoot = NormPoint(0.38f, 0.85f),
-                rightFoot = NormPoint(0.62f, 0.85f)
+                hip = NormPoint(0.50f, 0.70f),
+                leftHand = NormPoint(0.40f, 0.56f),
+                rightHand = NormPoint(0.60f, 0.56f),
+                leftFoot = NormPoint(0.42f, 0.85f),
+                rightFoot = NormPoint(0.58f, 0.85f)
             )
         )
     }
@@ -912,6 +1399,7 @@ private fun MannequinPoseTab(
     var sliderPos by remember(route.id) { mutableFloatStateOf(0f) }
     var isPlaying by remember(route.id) { mutableStateOf(false) }
     var snapToHolds by remember { mutableStateOf(true) }
+    var isCalibrating by remember { mutableStateOf(false) }
     var canvasSize by remember { mutableStateOf(IntSize.Zero) }
     var activeJoint by remember(route.id) { mutableStateOf<DragJoint?>(null) }
 
@@ -936,13 +1424,21 @@ private fun MannequinPoseTab(
     }
     val nearestFrameIdx = round(sliderPos).toInt().coerceIn(0, frames.size - 1)
 
-    val skeleton = remember(interpolatedPose, profile, canvasSize) {
+    val skeleton = remember(
+        interpolatedPose,
+        profile,
+        canvasSize,
+        route.estimatedWallHeightM,
+        route.mannequinScale
+    ) {
         if (canvasSize.width > 0 && canvasSize.height > 0) {
             IkSolver.solveSkeleton(
                 pose = interpolatedPose,
                 profile = profile,
                 canvasWidth = canvasSize.width.toFloat(),
-                canvasHeight = canvasSize.height.toFloat()
+                canvasHeight = canvasSize.height.toFloat(),
+                estimatedWallHeightM = route.estimatedWallHeightM,
+                mannequinScale = route.mannequinScale
             )
         } else null
     }
@@ -959,6 +1455,7 @@ private fun MannequinPoseTab(
             .padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
+        // Telemetry bar
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -997,6 +1494,7 @@ private fun MannequinPoseTab(
             )
         }
 
+        // Interactive mannequin canvas
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1005,7 +1503,6 @@ private fun MannequinPoseTab(
                 .border(1.dp, BorderSubtle, RoundedCornerShape(16.dp))
                 .onSizeChanged { canvasSize = it }
                 .pointerInput(route.id) {
-                    // Non-blocking gesture handler: swiping empty wall scrolls screen; dragging a joint moves the mannequin
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
                         val skel = currentSkeleton ?: return@awaitEachGesture
@@ -1074,42 +1571,46 @@ private fun MannequinPoseTab(
                 )
 
                 skeleton?.let { skel ->
-                    val unit = minOf(size.width, size.height) * 0.015f
+                    // Scale limb stroke widths proportionally to actual climber pixel height
+                    val limbUnit = (skel.climberHeightPx * 0.024f).coerceIn(4.5f, 16f)
+                    val handleRad = (skel.climberHeightPx * 0.026f).coerceIn(7f, 16f)
+
                     fun drawLimb(limb: LimbSolution, color: Color) {
                         val limbColor = if (limb.isOverstretched) DangerRed else color
-                        drawLine(limbColor, limb.root, limb.mid, strokeWidth = unit * 1.1f, cap = StrokeCap.Round)
-                        drawLine(limbColor, limb.mid, limb.end, strokeWidth = unit * 0.95f, cap = StrokeCap.Round)
-                        drawCircle(Color.White, radius = unit * 0.55f, center = limb.mid)
+                        drawLine(limbColor, limb.root, limb.mid, strokeWidth = limbUnit * 1.05f, cap = StrokeCap.Round)
+                        drawLine(limbColor, limb.mid, limb.end, strokeWidth = limbUnit * 0.90f, cap = StrokeCap.Round)
+                        drawCircle(Color.White, radius = (limbUnit * 0.45f).coerceAtLeast(3f), center = limb.mid)
                     }
 
-                    drawLine(Color(0xFFE2E8F0), skel.leftShoulder, skel.rightShoulder, strokeWidth = unit * 1.15f, cap = StrokeCap.Round)
-                    drawLine(Color(0xFFE2E8F0), skel.neck, skel.hip, strokeWidth = unit * 1.35f, cap = StrokeCap.Round)
-                    drawLine(Color(0xFFE2E8F0), skel.leftHipJoint, skel.rightHipJoint, strokeWidth = unit * 1.05f, cap = StrokeCap.Round)
+                    drawLine(Color(0xFFE2E8F0), skel.leftShoulder, skel.rightShoulder, strokeWidth = limbUnit * 1.15f, cap = StrokeCap.Round)
+                    drawLine(Color(0xFFE2E8F0), skel.neck, skel.hip, strokeWidth = limbUnit * 1.35f, cap = StrokeCap.Round)
+                    drawLine(Color(0xFFE2E8F0), skel.leftHipJoint, skel.rightHipJoint, strokeWidth = limbUnit * 1.05f, cap = StrokeCap.Round)
 
                     drawLimb(skel.leftArm, AccentCyan)
                     drawLimb(skel.rightArm, AccentCyan)
                     drawLimb(skel.leftLeg, AccentOrange)
                     drawLimb(skel.rightLeg, AccentOrange)
 
-                    drawCircle(Color(0xFFE2E8F0), radius = unit * 1.9f, center = skel.head)
-                    drawCircle(BgDark, radius = unit * 1.9f, center = skel.head, style = Stroke(width = unit * 0.3f))
+                    drawCircle(Color(0xFFE2E8F0), radius = skel.headRadiusPx, center = skel.head)
+                    drawCircle(BgDark, radius = skel.headRadiusPx, center = skel.head, style = Stroke(width = (limbUnit * 0.28f).coerceAtLeast(2f)))
 
+                    // Center of Mass plumb line
                     drawLine(
                         color = if (skel.isBalancedOverFeet) AccentGreen.copy(alpha = 0.55f) else AccentAmber.copy(alpha = 0.65f),
                         start = skel.centerOfMass,
                         end = Offset(skel.centerOfMass.x, size.height * 0.96f),
-                        strokeWidth = unit * 0.3f
+                        strokeWidth = (limbUnit * 0.28f).coerceAtLeast(2f)
                     )
                     drawCircle(
                         color = if (skel.isBalancedOverFeet) AccentGreen else AccentAmber,
-                        radius = unit * 0.85f,
+                        radius = (handleRad * 0.72f).coerceAtLeast(5f),
                         center = skel.centerOfMass
                     )
                     drawCircle(
                         color = Color.White,
-                        radius = unit * 0.85f,
+                        radius = (handleRad * 0.72f).coerceAtLeast(5f),
                         center = skel.centerOfMass,
-                        style = Stroke(width = unit * 0.25f)
+                        style = Stroke(width = 2f)
                     )
 
                     val handles = listOf(
@@ -1120,14 +1621,90 @@ private fun MannequinPoseTab(
                         skel.hip to Color(0xFFFACC15)
                     )
                     handles.forEach { (pt, col) ->
-                        drawCircle(col.copy(alpha = 0.32f), radius = unit * 2.1f, center = pt)
-                        drawCircle(col, radius = unit * 1.05f, center = pt)
-                        drawCircle(Color.White, radius = unit * 1.05f, center = pt, style = Stroke(width = unit * 0.25f))
+                        drawCircle(col.copy(alpha = 0.30f), radius = handleRad * 1.85f, center = pt)
+                        drawCircle(col, radius = handleRad * 0.92f, center = pt)
+                        drawCircle(Color.White, radius = handleRad * 0.92f, center = pt, style = Stroke(width = 2f))
                     }
                 }
             }
         }
 
+        // Restored Mannequin Scale & Context Calibration Card
+        Card(
+            colors = CardDefaults.cardColors(containerColor = SurfaceDark),
+            shape = RoundedCornerShape(16.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .border(1.dp, BorderSubtle, RoundedCornerShape(16.dp))
+        ) {
+            Column(
+                modifier = Modifier.padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            "התאמת גודל דמות לקיר (${String.format(Locale.US, "%.2f", route.mannequinScale)}x)",
+                            fontWeight = FontWeight.Bold,
+                            color = TextPrimary,
+                            fontSize = 13.sp
+                        )
+                        Text(
+                            route.wallScaleHint.ifBlank {
+                                "גובה תמונה משוער: ~${String.format(Locale.US, "%.1f", route.estimatedWallHeightM)} מ׳ • גובה מטפס: ${profile.heightCm} ס״מ"
+                            },
+                            fontSize = 11.sp,
+                            color = AccentCyan
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            isCalibrating = true
+                            onRecalibrate { hint ->
+                                isCalibrating = false
+                                Toast.makeText(context, "כויל אוטומטית: $hint", Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        enabled = !isCalibrating,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                    ) {
+                        Icon(Icons.Rounded.Straighten, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(if (isCalibrating) "מכייל..." else "כייל לקיר", fontSize = 11.sp)
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    FilledTonalIconButton(
+                        onClick = { onUpdateMannequinScale((route.mannequinScale - 0.1f).coerceAtLeast(0.4f)) },
+                        modifier = Modifier.size(30.dp)
+                    ) { Text("-", fontWeight = FontWeight.Bold) }
+
+                    Slider(
+                        value = route.mannequinScale.coerceIn(0.4f, 2.2f),
+                        onValueChange = { onUpdateMannequinScale(it) },
+                        valueRange = 0.4f..2.2f,
+                        modifier = Modifier.weight(1f),
+                        colors = SliderDefaults.colors(thumbColor = AccentCyan, activeTrackColor = AccentCyan)
+                    )
+
+                    FilledTonalIconButton(
+                        onClick = { onUpdateMannequinScale((route.mannequinScale + 0.1f).coerceAtMost(2.2f)) },
+                        modifier = Modifier.size(30.dp)
+                    ) { Text("+", fontWeight = FontWeight.Bold) }
+                }
+            }
+        }
+
+        // Continuous Pose Frame Slider Card
         Card(
             colors = CardDefaults.cardColors(containerColor = SurfaceDark),
             shape = RoundedCornerShape(16.dp),

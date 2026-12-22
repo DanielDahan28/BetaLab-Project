@@ -90,8 +90,19 @@ fun BetaLabApp(vm: BetaLabViewModel = viewModel()) {
                         vm.selectRoute(id)
                         currentTab = 1
                     },
-                    onAddRoute = { name, location, grade, angle, date, status, notes, img, vid ->
-                        vm.addRoute(name, location, grade, angle, date, status, notes, img, vid) { _, hasImage ->
+                    onAddRoute = { name, location, grade, angle, date, status, notes, img, vid, flashAllHolds ->
+                        vm.addRoute(
+                            name = name,
+                            location = location,
+                            grade = grade,
+                            wallAngleDeg = angle,
+                            date = date,
+                            status = status,
+                            notes = notes,
+                            pickedImageUri = img,
+                            pickedVideoUri = vid,
+                            flashAllHoldsMode = flashAllHolds
+                        ) { _, hasImage ->
                             if (hasImage) {
                                 currentTab = 1
                             }
@@ -110,10 +121,17 @@ fun BetaLabApp(vm: BetaLabViewModel = viewModel()) {
                     onUpdatePoseFrame = vm::updatePoseFrame,
                     onAddPoseFrame = vm::addPoseFrame,
                     onDeletePoseFrame = vm::deletePoseFrame,
+                    onUpdateMannequinScale = vm::updateMannequinScale,
+                    onRecalibrateMannequin = vm::recalibrateMannequinToWall,
                     onAttachImage = { routeId, uri -> vm.attachImageToRoute(routeId, uri, autoScan = true) },
                     onAttachVideo = vm::attachVideoToRoute,
                     onScanRoutes = vm::scanRoutesInImage,
+                    onScanWallFeatures = vm::scanWallFeaturesInImage,
+                    onScanFlashAllHolds = vm::scanAllHoldsFlashMode,
+                    onDetectFeatureAtPointForPicker = vm::detectSingleFeatureForPicker,
                     onApplyDetectedCandidate = vm::applyDetectedCandidate,
+                    onApplySelectedFeatures = vm::applySelectedFeatures,
+                    onApplyFlashSelectedHolds = vm::applyFlashSelectedHolds,
                     onDismissDetectionPicker = vm::dismissDetectionPicker,
                     onExtractVideoFrame = vm::extractVideoFrameAsBackground
                 )
@@ -121,8 +139,10 @@ fun BetaLabApp(vm: BetaLabViewModel = viewModel()) {
                     val jsonExport = remember(db) { vm.exportJsonString() }
                     ProfileScreen(
                         profile = db.profile,
+                        routes = db.routes,
                         jsonExport = jsonExport,
                         onUpdateProfile = vm::updateProfile,
+                        onImportJson = vm::importJsonBackup,
                         onResetDemoData = vm::resetDemoData
                     )
                 }

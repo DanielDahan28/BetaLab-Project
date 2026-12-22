@@ -10,6 +10,7 @@ import androidx.compose.ui.graphics.ColorMatrix
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -503,5 +504,125 @@ fun DrawScope.drawSculptedHold(
         val badgeRadius = (baseRadius * 0.48f).coerceIn(14f, 32f)
         val badgeCenter = Offset(cx + baseRadius * 0.85f, cy - baseRadius * 0.85f)
         drawStepBadge(badgeCenter, badgeRadius, hold.stepOrder, hold.note.isNotBlank())
+    }
+}
+
+
+/**
+ * Interactive picker renderer for Flash (All-Holds) mode and Wall Features selection:
+ * - Background photo is dimmed grayscale
+ * - Unselected candidate holds appear with a subtle dashed outline
+ * - Selected holds (and optional already-existing route holds) pop out in vibrant original color
+ */
+fun DrawScope.drawSelectableWallOverlay(
+    wallBitmap: ImageBitmap?,
+    existingHolds: List<Hold>,
+    candidateHolds: List<Hold>,
+    selectedOrder: List<String>,
+    bgDimFactor: Float = 0.42f
+) {
+    val selectedIds = selectedOrder.toSet()
+    val orderIndexMap = selectedOrder.withIndex().associate { (idx, id) -> id to (idx + 1) }
+    val dstW = size.width.toInt().coerceAtLeast(1)
+    val dstH = size.height.toInt().coerceAtLeast(1)
+    val dstSize = IntSize(dstW, dstH)
+    val unit = minOf(size.width, size.height) * 0.008f
+
+    if (wallBitmap != null) {
+        drawImage(
+            image = wallBitmap,
+            dstOffset = IntOffset.Zero,
+            dstSize = dstSize,
+            colorFilter = grayscaleDimFilter(bgDimFactor)
+        )
+    } else {
+        drawDefaultClimbingWall()
+    }
+
+    val selectedCandidates = candidateHolds.filter { it.id in selectedIds }
+    val unselectedCandidates = candidateHolds.filter { it.id !in selectedIds }
+
+    val poppedHolds = (existingHolds + selectedCandidates).filter { it.contour.size >= 3 }
+    val poppedPaths = poppedHolds.map { it to buildSmoothContourPath(it.contour, size.width, size.height) }
+
+    // 1. Draw unselected candidates softly so the user can see what is tappable
+    val dashed = PathEffect.dashPathEffect(floatArrayOf(12f, 8f), 0f)
+    for (hold in unselectedCandidates) {
+        if (hold.contour.size < 3) continue
+        val path = buildSmoothContourPath(hold.contour, size.width, size.height)
+        val c = if (hold.isWallFeature) Color(0xFFF59E0B) else parseHoldColor(hold.colorHex)
+        drawPath(path = path, color = c.copy(alpha = 0.14f))
+        drawPath(
+            path = path,
+            color = c.copy(alpha = 0.72f),
+            style = Stroke(
+                width = (unit * 0.55f).coerceAtLeast(2f),
+                pathEffect = dashed,
+                join = StrokeJoin.Round,
+                cap = StrokeCap.Round
+            )
+        )
+    }
+
+    // 2. Pop out selected & existing holds in vibrant full color
+    if (poppedPaths.isNotEmpty()) {
+        for ((hold, path) in poppedPaths) {
+            withTransform({ translate(unit * 1.1f, unit * 1.5f) }) {
+                drawPath(path = path, color = Color(0xAA000000))
+            }
+            val glowColor = if (hold.isWallFeature) Color(0xFFF59E0B) else parseHoldColor(hold.colorHex)
+            drawPath(
+                path = path,
+                color = glowColor.copy(alpha = 0.50f),
+                style = Stroke(width = unit * 1.8f, join = StrokeJoin.Round, cap = StrokeCap.Round)
+            )
+        }
+
+        if (wallBitmap != null) {
+            val unionPath = Path().apply {
+                for ((_, p) in poppedPaths) addPath(p)
+            }
+            clipPath(unionPath) {
+                drawImage(
+                    image = wallBitmap,
+                    dstOffset = IntOffset.Zero,
+                    dstSize = dstSize,
+                    colorFilter = vibrantPopFilter()
+                )
+            }
+        }
+
+        for ((hold, path) in poppedPaths) {
+            val stepNum = orderIndexMap[hold.id]
+            val isFromSelection = stepNum != null
+            val rimColor = when {
+                hold.isWallFeature -> Color(0xFFFBBF24)
+                isFromSelection -> Color.White
+                else -> parseHoldColor(hold.colorHex).lighten(0.4f)
+            }
+            drawPath(
+                path = path,
+                color = rimColor,
+                style = Stroke(
+                    width = (unit * if (isFromSelection) 0.85f else 0.55f).coerceAtLeast(2.2f),
+                    join = StrokeJoin.Round,
+                    cap = StrokeCap.Round
+                )
+            )
+            if (stepNum != null) {
+                var minY = Float.MAX_VALUE; var maxX = -Float.MAX_VALUE
+                for (pt in hold.contour) {
+                    val px = pt.x * size.width; val py = pt.y * size.height
+                    if (px > maxX) maxX = px
+                    if (py < minY) minY = py
+                }
+                val r = (minOf(size.width, size.height) * 0.022f).coerceIn(13f, 26f)
+                val center = Offset(
+                    (maxX + r * 0.25f).coerceAtMost(size.width - r),
+                    (minY - r * 0.2f).coerceAtLeast(r)
+                )
+                drawStepBadge(center, r, stepNum, hasNote = hold.isWallFeature)
+            }
+        }
     }
 }
