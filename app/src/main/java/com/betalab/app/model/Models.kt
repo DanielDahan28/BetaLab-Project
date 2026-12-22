@@ -29,23 +29,33 @@ enum class HoldShape(val labelHe: String) {
 }
 
 @Serializable
+data class NormPoint(
+    val x: Float,
+    val y: Float
+)
+
+@Serializable
 data class Hold(
     val id: String,
-    val x: Float,              // Normalized 0f..1f
-    val y: Float,              // Normalized 0f..1f
+    val x: Float,              // Normalized centroid 0f..1f
+    val y: Float,              // Normalized centroid 0f..1f
     val role: HoldRole = HoldRole.HAND,
     val shape: HoldShape = HoldShape.JUG,
     val colorHex: String = "#E74C3C",
     val rotationDeg: Float = 0f,
     val scale: Float = 1.0f,
     val stepOrder: Int = 1,
-    val note: String = ""
+    val note: String = "",
+    // Real pixel-segmented outline polygon in normalized 0f..1f coordinates.
+    // Empty for template/demo holds without a real photo segmentation.
+    val contour: List<NormPoint> = emptyList()
 )
 
-@Serializable
-data class NormPoint(
-    val x: Float,
-    val y: Float
+data class DetectedRouteCandidate(
+    val id: String,
+    val colorNameHe: String,
+    val colorHex: String,
+    val holds: List<Hold>
 )
 
 @Serializable

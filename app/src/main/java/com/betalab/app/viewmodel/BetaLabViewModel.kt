@@ -10,15 +10,18 @@ import com.betalab.app.data.RouteRepository
 import com.betalab.app.model.BetaLabDatabase
 import com.betalab.app.model.ClimberProfile
 import com.betalab.app.model.ClimbingRoute
+import com.betalab.app.model.DetectedRouteCandidate
 import com.betalab.app.model.Hold
 import com.betalab.app.model.HoldRole
 import com.betalab.app.model.HoldShape
 import com.betalab.app.model.NormPoint
 import com.betalab.app.model.PoseFrame
 import com.betalab.app.model.RouteStatus
+import com.betalab.app.vision.RouteDetector
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -28,6 +31,14 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
 import java.util.UUID
+
+data class DetectionUiState(
+    val isScanning: Boolean = false,
+    val routeId: String? = null,
+    val candidates: List<DetectedRouteCandidate> = emptyList(),
+    val showPicker: Boolean = false,
+    val errorMessage: String? = null
+)
 
 class BetaLabViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -39,7 +50,11 @@ class BetaLabViewModel(application: Application) : AndroidViewModel(application)
     private val _selectedRouteId = MutableStateFlow(_db.value.routes.firstOrNull()?.id)
     val selectedRouteId: StateFlow<String?> = _selectedRouteId.asStateFlow()
 
+    private val _detectionState = MutableStateFlow(DetectionUiState())
+    val detectionState: StateFlow<DetectionUiState> = _detectionState.asStateFlow()
+
     private var saveJob: Job? = null
+    private var scanJob: Job? = null
 
     fun selectRoute(routeId: String) {
         _selectedRouteId.value = routeId
@@ -83,10 +98,11 @@ class BetaLabViewModel(application: Application) : AndroidViewModel(application)
         status: RouteStatus,
         notes: String,
         pickedImageUri: Uri?,
-        pickedVideoUri: Uri?
+        pickedVideoUri: Uri?,
+        onCreated: ((routeId: String, hasImage: Boolean) -> Unit)? = null
     ) {
         viewModelScope.launch(Dispatchers.IO) {
-            val savedImage = pickedImageUri?.let { repo.copyMediaToInternal(it, "img", "jpg") }
+            val savedImage = pickedImageUri?.let { repo.importImageNormalized(it) }
             val savedVideo = pickedVideoUri?.let { uri ->
                 val persisted = runCatching {
                     getApplication<Application>().contentResolver.takePersistableUriPermission(
@@ -127,6 +143,10 @@ class BetaLabViewModel(application: Application) : AndroidViewModel(application)
                     state.copy(routes = listOf(newRoute) + state.routes)
                 }
                 _selectedRouteId.value = newRoute.id
+                onCreated?.invoke(newRoute.id, savedImage != null)
+                if (savedImage != null) {
+                    scanRoutesInImage(newRoute.id, savedImage)
+                }
             }
         }
     }
@@ -158,12 +178,96 @@ class BetaLabViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun attachImageToRoute(routeId: String, imageUri: Uri) {
+    fun attachImageToRoute(routeId: String, imageUri: Uri, autoScan: Boolean = true) {
         viewModelScope.launch(Dispatchers.IO) {
-            val saved = repo.copyMediaToInternal(imageUri, "img", "jpg")
+            val saved = repo.importImageNormalized(imageUri)
             if (saved != null) {
                 withContext(Dispatchers.Main) {
                     updateRouteById(routeId, immediateSave = true) { it.copy(imageUri = saved) }
+                    if (autoScan) {
+                        scanRoutesInImage(routeId, saved)
+                    }
+                }
+            }
+        }
+    }
+
+    fun scanRoutesInImage(routeId: String, imageUriStr: String) {
+        scanJob?.cancel()
+        _detectionState.value = DetectionUiState(isScanning = true, routeId = routeId)
+        scanJob = viewModelScope.launch(Dispatchers.IO) {
+            val bitmap = repo.loadBitmapFromUriString(imageUriStr, maxEdgePx = 1024)
+            val candidates = if (bitmap != null) {
+                val res = RouteDetector.detectRoutes(bitmap)
+                bitmap.recycle()
+                res
+            } else {
+                emptyList()
+            }
+            if (!isActive) return@launch
+            withContext(Dispatchers.Main) {
+                _detectionState.value = DetectionUiState(
+                    isScanning = false,
+                    routeId = routeId,
+                    candidates = candidates,
+                    showPicker = true,
+                    errorMessage = if (candidates.isEmpty()) {
+                        "לא זוהו מסלולים צבעוניים מובהקים בתמונה. אפשר לסמן כל אחיזה (כולל שחור/לבן) בלחיצה ארוכה עם מטה הקסם."
+                    } else null
+                )
+            }
+        }
+    }
+
+    fun applyDetectedCandidate(routeId: String, candidate: DetectedRouteCandidate) {
+        updateRouteById(routeId, immediateSave = true) { route ->
+            route.copy(holds = candidate.holds)
+        }
+        dismissDetectionPicker()
+    }
+
+    fun dismissDetectionPicker() {
+        scanJob?.cancel()
+        _detectionState.value = DetectionUiState()
+    }
+
+    /**
+     * Magic Wand segmentation on a photo: segments the real hold shape around (normX, normY).
+     * Falls back to a manual template hold if the route has no photo or segmentation fails.
+     */
+    fun addHoldSmart(
+        routeId: String,
+        normX: Float,
+        normY: Float,
+        onResult: (Hold?) -> Unit
+    ) {
+        val route = _db.value.routes.firstOrNull { it.id == routeId }
+        val nextStep = (route?.holds?.maxOfOrNull { it.stepOrder } ?: 0) + 1
+        val imageUri = route?.imageUri
+
+        if (imageUri == null) {
+            val manual = addHold(routeId, normX, normY)
+            onResult(manual)
+            return
+        }
+
+        viewModelScope.launch(Dispatchers.IO) {
+            val bitmap = repo.loadBitmapFromUriString(imageUri, maxEdgePx = 1024)
+            val detected = if (bitmap != null) {
+                val h = RouteDetector.detectHoldAtPoint(bitmap, normX, normY, nextStep)
+                bitmap.recycle()
+                h
+            } else null
+
+            withContext(Dispatchers.Main) {
+                if (detected != null) {
+                    updateRouteById(routeId, immediateSave = true) { r ->
+                        r.copy(holds = r.holds + detected)
+                    }
+                    onResult(detected)
+                } else {
+                    // Do not drop a generic cartoon hold on top of a real photo if user tapped empty wall
+                    onResult(null)
                 }
             }
         }
@@ -202,11 +306,16 @@ class BetaLabViewModel(application: Application) : AndroidViewModel(application)
                 if (savedUri != null) {
                     updateRouteById(routeId, immediateSave = true) { it.copy(imageUri = savedUri) }
                     onResult(true)
+                    scanRoutesInImage(routeId, savedUri)
                 } else {
                     onResult(false)
                 }
             }
         }
+    }
+
+    fun loadWallBitmap(uriStr: String): Bitmap? {
+        return repo.loadBitmapFromUriString(uriStr, maxEdgePx = 1400)
     }
 
     fun addHold(routeId: String, normX: Float, normY: Float): Hold {

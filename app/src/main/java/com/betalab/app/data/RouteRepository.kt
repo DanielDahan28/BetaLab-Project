@@ -1,6 +1,10 @@
 package com.betalab.app.data
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.media.ExifInterface
 import android.net.Uri
 import com.betalab.app.model.BetaLabDatabase
 import com.betalab.app.model.ClimberProfile
@@ -14,7 +18,9 @@ import com.betalab.app.model.RouteStatus
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.io.FileOutputStream
 import java.util.UUID
+import kotlin.math.max
 
 class RouteRepository(private val context: Context) {
 
@@ -70,6 +76,103 @@ class RouteRepository(private val context: Context) {
             }
             Uri.fromFile(outFile).toString()
         }.getOrNull()
+    }
+
+    /**
+     * Copies an image URI into internal storage while:
+     * 1) Applying EXIF rotation (prevents sideways Samsung/phone camera photos)
+     * 2) Safely downscaling huge photos to max 1600px on the long edge (prevents OOM & speeds CV)
+     */
+    fun importImageNormalized(sourceUri: Uri, maxEdgePx: Int = 1600): String? {
+        return runCatching {
+            // Read EXIF orientation first
+            val orientation = context.contentResolver.openInputStream(sourceUri)?.use { inp ->
+                runCatching {
+                    ExifInterface(inp).getAttributeInt(
+                        ExifInterface.TAG_ORIENTATION,
+                        ExifInterface.ORIENTATION_NORMAL
+                    )
+                }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+            } ?: ExifInterface.ORIENTATION_NORMAL
+
+            // Bounds check
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            context.contentResolver.openInputStream(sourceUri)?.use { inp ->
+                BitmapFactory.decodeStream(inp, null, bounds)
+            }
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+                return@runCatching copyMediaToInternal(sourceUri, "img", "jpg")
+            }
+
+            var sampleSize = 1
+            val longest = max(bounds.outWidth, bounds.outHeight)
+            while (longest / (sampleSize * 2) >= maxEdgePx) {
+                sampleSize *= 2
+            }
+
+            val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+            val decoded = context.contentResolver.openInputStream(sourceUri)?.use { inp ->
+                BitmapFactory.decodeStream(inp, null, opts)
+            } ?: return@runCatching null
+
+            val rotated = applyExifOrientation(decoded, orientation)
+            if (rotated !== decoded) decoded.recycle()
+
+            val dir = File(context.filesDir, "media").apply { mkdirs() }
+            val outFile = File(dir, "img_${UUID.randomUUID()}.jpg")
+            FileOutputStream(outFile).use { out ->
+                rotated.compress(Bitmap.CompressFormat.JPEG, 90, out)
+            }
+            rotated.recycle()
+            Uri.fromFile(outFile).toString()
+        }.getOrNull()
+    }
+
+    fun loadBitmapFromUriString(uriStr: String, maxEdgePx: Int = 1600): Bitmap? {
+        return runCatching {
+            val uri = Uri.parse(uriStr)
+            val orientation = context.contentResolver.openInputStream(uri)?.use { inp ->
+                runCatching {
+                    ExifInterface(inp).getAttributeInt(
+                        ExifInterface.TAG_ORIENTATION,
+                        ExifInterface.ORIENTATION_NORMAL
+                    )
+                }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+            } ?: ExifInterface.ORIENTATION_NORMAL
+
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            context.contentResolver.openInputStream(uri)?.use { inp ->
+                BitmapFactory.decodeStream(inp, null, bounds)
+            }
+            var sampleSize = 1
+            val longest = max(bounds.outWidth, bounds.outHeight)
+            if (longest > 0) {
+                while (longest / (sampleSize * 2) >= maxEdgePx) {
+                    sampleSize *= 2
+                }
+            }
+            val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+            val decoded = context.contentResolver.openInputStream(uri)?.use { inp ->
+                BitmapFactory.decodeStream(inp, null, opts)
+            } ?: return@runCatching null
+
+            val oriented = applyExifOrientation(decoded, orientation)
+            if (oriented !== decoded) decoded.recycle()
+            oriented
+        }.getOrNull()
+    }
+
+    private fun applyExifOrientation(bitmap: Bitmap, orientation: Int): Bitmap {
+        val matrix = Matrix()
+        when (orientation) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+            ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+            ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.preScale(-1f, 1f)
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.preScale(1f, -1f)
+            else -> return bitmap
+        }
+        return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
     }
 
     fun createDefaultDatabase(): BetaLabDatabase {

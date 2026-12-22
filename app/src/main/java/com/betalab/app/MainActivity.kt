@@ -42,6 +42,7 @@ class MainActivity : ComponentActivity() {
 fun BetaLabApp(vm: BetaLabViewModel = viewModel()) {
     val db by vm.db.collectAsState()
     val selectedRouteId by vm.selectedRouteId.collectAsState()
+    val detectionState by vm.detectionState.collectAsState()
     var currentTab by remember { mutableIntStateOf(0) }
 
     val selectedRoute = remember(db.routes, selectedRouteId) {
@@ -89,20 +90,31 @@ fun BetaLabApp(vm: BetaLabViewModel = viewModel()) {
                         vm.selectRoute(id)
                         currentTab = 1
                     },
-                    onAddRoute = vm::addRoute,
+                    onAddRoute = { name, location, grade, angle, date, status, notes, img, vid ->
+                        vm.addRoute(name, location, grade, angle, date, status, notes, img, vid) { _, hasImage ->
+                            if (hasImage) {
+                                currentTab = 1
+                            }
+                        }
+                    },
                     onDeleteRoute = vm::deleteRoute
                 )
                 1 -> SimulationScreen(
                     route = selectedRoute,
                     profile = db.profile,
-                    onAddHold = vm::addHold,
+                    detectionState = detectionState,
+                    loadWallBitmap = vm::loadWallBitmap,
+                    onAddHoldSmart = vm::addHoldSmart,
                     onUpdateHold = vm::updateHold,
                     onDeleteHold = vm::deleteHold,
                     onUpdatePoseFrame = vm::updatePoseFrame,
                     onAddPoseFrame = vm::addPoseFrame,
                     onDeletePoseFrame = vm::deletePoseFrame,
-                    onAttachImage = vm::attachImageToRoute,
+                    onAttachImage = { routeId, uri -> vm.attachImageToRoute(routeId, uri, autoScan = true) },
                     onAttachVideo = vm::attachVideoToRoute,
+                    onScanRoutes = vm::scanRoutesInImage,
+                    onApplyDetectedCandidate = vm::applyDetectedCandidate,
+                    onDismissDetectionPicker = vm::dismissDetectionPicker,
                     onExtractVideoFrame = vm::extractVideoFrameAsBackground
                 )
                 2 -> {
