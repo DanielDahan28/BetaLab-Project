@@ -374,11 +374,13 @@ private fun RouteCard(
                         fontSize = 11.sp,
                         color = TextSecondary
                     )
-                    Text(
-                        "${route.poseFrames.size} פריימי מנח",
-                        fontSize = 11.sp,
-                        color = AccentCyan
-                    )
+                    if (route.videoUri != null) {
+                        Text(
+                            "כולל וידאו",
+                            fontSize = 11.sp,
+                            color = AccentCyan
+                        )
+                    }
                     Text(
                         route.date,
                         fontSize = 11.sp,

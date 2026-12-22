@@ -221,7 +221,7 @@ fun ProfileScreen(
             }
         }
 
-        // Mannequin Proportions Card
+        // Personal Climber Info Card
         Card(
             colors = CardDefaults.cardColors(containerColor = SurfaceDark),
             shape = RoundedCornerShape(16.dp),
@@ -233,7 +233,7 @@ fun ProfileScreen(
                 modifier = Modifier.padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Text("פרופורציות הדמות (2-Bone IK)", fontWeight = FontWeight.Bold, color = AccentCyan)
+                Text("נתונים אישיים", fontWeight = FontWeight.Bold, color = AccentCyan)
 
                 Text("גובה: ${profile.heightCm} ס״מ", color = TextPrimary, fontSize = 14.sp)
                 Slider(
@@ -253,7 +253,7 @@ fun ProfileScreen(
                 )
 
                 Text(
-                    "ערכים אלו משמשים לכיול גודל הדמות ביחס לקיר ולזיהוי מתיחת יתר.",
+                    "נתוני גובה ומוטת ידיים נשמרים בפרופיל האישי שלך.",
                     fontSize = 12.sp,
                     color = TextSecondary
                 )

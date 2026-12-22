@@ -46,7 +46,7 @@ data class Hold(
     val scale: Float = 1.0f,
     val stepOrder: Int = 1,
     val note: String = "",
-    // Real pixel-segmented outline polygon in normalized 0f..1f coordinates.
+    // Real pixel-segmented outline polygon in normalized 0f..1f coordinates
     val contour: List<NormPoint> = emptyList(),
     // True when this hold is a large wall extension / wooden volume (feature)
     val isWallFeature: Boolean = false
@@ -59,27 +59,9 @@ data class DetectedRouteCandidate(
     val holds: List<Hold>
 )
 
-data class WallScaleEstimate(
-    val estimatedHeightMeters: Float,
-    val matTopY: Float?,
-    val clueSummaryHe: String
-)
-
 data class FullWallScanResult(
     val routes: List<DetectedRouteCandidate>,
-    val features: List<Hold>,
-    val scaleEstimate: WallScaleEstimate
-)
-
-@Serializable
-data class PoseFrame(
-    val id: String,
-    val label: String,
-    val hip: NormPoint,
-    val leftHand: NormPoint,
-    val rightHand: NormPoint,
-    val leftFoot: NormPoint,
-    val rightFoot: NormPoint
+    val features: List<Hold>
 )
 
 @Serializable
@@ -94,21 +76,14 @@ data class ClimbingRoute(
     val notes: String = "",
     val imageUri: String? = null,
     val videoUri: String? = null,
-    val holds: List<Hold> = emptyList(),
-    val poseFrames: List<PoseFrame> = emptyList(),
-    // Context-calibrated real-world height of the photo frame in meters (used for 2D mannequin scale)
-    val estimatedWallHeightM: Float = 4.2f,
-    // Manual user size multiplier for fine-tuning the 2D mannequin relative to the wall
-    val mannequinScale: Float = 1.0f,
-    // Short Hebrew explanation of which context clues calibrated the wall scale
-    val wallScaleHint: String = ""
+    val holds: List<Hold> = emptyList()
 )
 
 @Serializable
 data class ClimberProfile(
     val heightCm: Int = 176,
     val apeIndexCm: Int = 2,
-    // Null means auto-computed from the hardest completed route; non-null is a manual user override
+    // Null means auto-computed from hardest completed route; non-null is a manual override
     val manualClimbingGrade: String? = null
 )
 

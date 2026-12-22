@@ -12,8 +12,6 @@ import com.betalab.app.model.ClimbingRoute
 import com.betalab.app.model.Hold
 import com.betalab.app.model.HoldRole
 import com.betalab.app.model.HoldShape
-import com.betalab.app.model.NormPoint
-import com.betalab.app.model.PoseFrame
 import com.betalab.app.model.RouteStatus
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -84,14 +82,8 @@ class RouteRepository(private val context: Context) {
         }.getOrNull()
     }
 
-    /**
-     * Copies an image URI into internal storage while:
-     * 1) Applying EXIF rotation (prevents sideways Samsung/phone camera photos)
-     * 2) Safely downscaling huge photos to max 1600px on the long edge (prevents OOM & speeds CV)
-     */
-    fun importImageNormalized(sourceUri: Uri, maxEdgePx: Int = 1600): String? {
+    fun importImageNormalized(sourceUri: Uri, maxEdgePx: Int = 1800): String? {
         return runCatching {
-            // Read EXIF orientation first
             val orientation = context.contentResolver.openInputStream(sourceUri)?.use { inp ->
                 runCatching {
                     ExifInterface(inp).getAttributeInt(
@@ -101,7 +93,6 @@ class RouteRepository(private val context: Context) {
                 }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
             } ?: ExifInterface.ORIENTATION_NORMAL
 
-            // Bounds check
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             context.contentResolver.openInputStream(sourceUri)?.use { inp ->
                 BitmapFactory.decodeStream(inp, null, bounds)
@@ -127,7 +118,7 @@ class RouteRepository(private val context: Context) {
             val dir = File(context.filesDir, "media").apply { mkdirs() }
             val outFile = File(dir, "img_${UUID.randomUUID()}.jpg")
             FileOutputStream(outFile).use { out ->
-                rotated.compress(Bitmap.CompressFormat.JPEG, 90, out)
+                rotated.compress(Bitmap.CompressFormat.JPEG, 92, out)
             }
             rotated.recycle()
             Uri.fromFile(outFile).toString()
@@ -194,58 +185,11 @@ class RouteRepository(private val context: Context) {
             holds = listOf(
                 Hold("h1", 0.34f, 0.84f, HoldRole.FOOT, HoldShape.FOOTHOLD, "#E74C3C", 10f, 0.9f, 1, "רגל שמאל התחלתית"),
                 Hold("h2", 0.62f, 0.80f, HoldRole.FOOT, HoldShape.FOOTHOLD, "#E74C3C", -15f, 0.9f, 1, "רגל ימין דוחפת"),
-                Hold("h3", 0.42f, 0.63f, HoldRole.START, HoldShape.JUG, "#E74C3C", -12f, 1.15f, 1, "התחלה בשתי ידיים — לשמור אגן צמוד לקיר"),
-                Hold("h4", 0.68f, 0.52f, HoldRole.HAND, HoldShape.SLOPER, "#E74C3C", 22f, 1.25f, 2, "סלופר שטוח, למשוך בזווית נמוכה"),
-                Hold("h5", 0.29f, 0.43f, HoldRole.HAND, HoldShape.PINCH, "#E74C3C", -28f, 1.1f, 3, "פינץ׳ חד עם אגודל למעלה"),
-                Hold("h6", 0.56f, 0.31f, HoldRole.HAND, HoldShape.CRIMP, "#E74C3C", 5f, 1.0f, 4, "קרוקס! חצי קרימפ + דרופ-ני ימינה"),
-                Hold("h7", 0.48f, 0.14f, HoldRole.FINISH, HoldShape.JUG, "#E74C3C", 0f, 1.3f, 5, "אחיזת סיום עמוקה — לייצב 3 שניות")
-            ),
-            poseFrames = listOf(
-                PoseFrame(
-                    id = "pf1",
-                    label = "פתיחה (התחלה)",
-                    hip = NormPoint(0.48f, 0.72f),
-                    leftHand = NormPoint(0.39f, 0.63f),
-                    rightHand = NormPoint(0.46f, 0.63f),
-                    leftFoot = NormPoint(0.34f, 0.84f),
-                    rightFoot = NormPoint(0.62f, 0.80f)
-                ),
-                PoseFrame(
-                    id = "pf2",
-                    label = "שליחה לסלופר ימין",
-                    hip = NormPoint(0.52f, 0.64f),
-                    leftHand = NormPoint(0.42f, 0.63f),
-                    rightHand = NormPoint(0.68f, 0.52f),
-                    leftFoot = NormPoint(0.34f, 0.84f),
-                    rightFoot = NormPoint(0.62f, 0.80f)
-                ),
-                PoseFrame(
-                    id = "pf3",
-                    label = "קרוס לפינץ׳ שמאל",
-                    hip = NormPoint(0.46f, 0.56f),
-                    leftHand = NormPoint(0.29f, 0.43f),
-                    rightHand = NormPoint(0.68f, 0.52f),
-                    leftFoot = NormPoint(0.42f, 0.65f),
-                    rightFoot = NormPoint(0.62f, 0.80f)
-                ),
-                PoseFrame(
-                    id = "pf4",
-                    label = "קרוקס — מתיחה לקרימפ",
-                    hip = NormPoint(0.48f, 0.47f),
-                    leftHand = NormPoint(0.29f, 0.43f),
-                    rightHand = NormPoint(0.56f, 0.31f),
-                    leftFoot = NormPoint(0.42f, 0.63f),
-                    rightFoot = NormPoint(0.66f, 0.54f)
-                ),
-                PoseFrame(
-                    id = "pf5",
-                    label = "סיום (Top)",
-                    hip = NormPoint(0.47f, 0.34f),
-                    leftHand = NormPoint(0.45f, 0.14f),
-                    rightHand = NormPoint(0.52f, 0.14f),
-                    leftFoot = NormPoint(0.29f, 0.45f),
-                    rightFoot = NormPoint(0.58f, 0.50f)
-                )
+                Hold("h3", 0.42f, 0.63f, HoldRole.START, HoldShape.JUG, "#E74C3C", -12f, 1.15f, 1, "התחלה בשתי ידיים"),
+                Hold("h4", 0.68f, 0.52f, HoldRole.HAND, HoldShape.SLOPER, "#E74C3C", 22f, 1.25f, 2, "סלופר שטוח"),
+                Hold("h5", 0.29f, 0.43f, HoldRole.HAND, HoldShape.PINCH, "#E74C3C", -28f, 1.1f, 3, "פינץ׳ חד"),
+                Hold("h6", 0.56f, 0.31f, HoldRole.HAND, HoldShape.CRIMP, "#E74C3C", 5f, 1.0f, 4, "קרוקס — חצי קרימפ"),
+                Hold("h7", 0.48f, 0.14f, HoldRole.FINISH, HoldShape.JUG, "#E74C3C", 0f, 1.3f, 5, "אחיזת סיום עמוקה")
             )
         )
 
@@ -259,31 +203,11 @@ class RouteRepository(private val context: Context) {
             status = RouteStatus.SENT,
             notes = "עבודת רגליים איטית, משקל מעל כף רגל ימין לפני העלייה לווליום.",
             holds = listOf(
-                Hold("b1", 0.30f, 0.80f, HoldRole.FOOT, HoldShape.VOLUME, "#3B82F6", 15f, 1.35f, 1, "ווליום בסיס"),
+                Hold("b1", 0.30f, 0.80f, HoldRole.FOOT, HoldShape.VOLUME, "#3B82F6", 15f, 1.35f, 1, "ווליום בסיס", isWallFeature = true),
                 Hold("b2", 0.52f, 0.66f, HoldRole.START, HoldShape.SLOPER, "#3B82F6", -10f, 1.1f, 1, "איזון עדין"),
                 Hold("b3", 0.68f, 0.46f, HoldRole.HAND, HoldShape.POCKET, "#3B82F6", 0f, 1.0f, 2, "פוקט שתי אצבעות"),
-                Hold("b4", 0.40f, 0.34f, HoldRole.HAND, HoldShape.VOLUME, "#3B82F6", -18f, 1.4f, 3, "ללחוץ מלמעלה (Mantle)"),
+                Hold("b4", 0.40f, 0.34f, HoldRole.HAND, HoldShape.VOLUME, "#3B82F6", -18f, 1.4f, 3, "מנטל על הווליום", isWallFeature = true),
                 Hold("b5", 0.46f, 0.15f, HoldRole.FINISH, HoldShape.JUG, "#3B82F6", 4f, 1.15f, 4, "סיום נקי")
-            ),
-            poseFrames = listOf(
-                PoseFrame(
-                    id = "bp1",
-                    label = "עמידת פתיחה",
-                    hip = NormPoint(0.44f, 0.72f),
-                    leftHand = NormPoint(0.48f, 0.66f),
-                    rightHand = NormPoint(0.55f, 0.66f),
-                    leftFoot = NormPoint(0.30f, 0.80f),
-                    rightFoot = NormPoint(0.56f, 0.84f)
-                ),
-                PoseFrame(
-                    id = "bp2",
-                    label = "מנטל על ווליום",
-                    hip = NormPoint(0.45f, 0.50f),
-                    leftHand = NormPoint(0.40f, 0.34f),
-                    rightHand = NormPoint(0.68f, 0.46f),
-                    leftFoot = NormPoint(0.30f, 0.76f),
-                    rightFoot = NormPoint(0.52f, 0.66f)
-                )
             )
         )
 

@@ -7,7 +7,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.AccessibilityNew
+import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Terrain
 import androidx.compose.material3.*
@@ -63,8 +63,8 @@ fun BetaLabApp(vm: BetaLabViewModel = viewModel()) {
                 NavigationBarItem(
                     selected = currentTab == 1,
                     onClick = { currentTab = 1 },
-                    icon = { Icon(Icons.Rounded.AccessibilityNew, contentDescription = "הדמיה") },
-                    label = { Text("הדמיה") },
+                    icon = { Icon(Icons.Rounded.Layers, contentDescription = "המסלול") },
+                    label = { Text("המסלול") },
                     colors = NavigationBarItemDefaults.colors(selectedIconColor = AccentOrange, selectedTextColor = AccentOrange)
                 )
                 NavigationBarItem(
@@ -112,27 +112,21 @@ fun BetaLabApp(vm: BetaLabViewModel = viewModel()) {
                 )
                 1 -> SimulationScreen(
                     route = selectedRoute,
-                    profile = db.profile,
                     detectionState = detectionState,
                     loadWallBitmap = vm::loadWallBitmap,
                     onAddHoldSmart = vm::addHoldSmart,
                     onUpdateHold = vm::updateHold,
                     onDeleteHold = vm::deleteHold,
-                    onUpdatePoseFrame = vm::updatePoseFrame,
-                    onAddPoseFrame = vm::addPoseFrame,
-                    onDeletePoseFrame = vm::deletePoseFrame,
-                    onUpdateMannequinScale = vm::updateMannequinScale,
-                    onRecalibrateMannequin = vm::recalibrateMannequinToWall,
                     onAttachImage = { routeId, uri -> vm.attachImageToRoute(routeId, uri, autoScan = true) },
                     onAttachVideo = vm::attachVideoToRoute,
                     onScanRoutes = vm::scanRoutesInImage,
                     onScanWallFeatures = vm::scanWallFeaturesInImage,
                     onScanFlashAllHolds = vm::scanAllHoldsFlashMode,
-                    onDetectFeatureAtPointForPicker = vm::detectSingleFeatureForPicker,
+                    onDetectPointDuringSelection = vm::detectPointDuringSelection,
                     onApplyDetectedCandidate = vm::applyDetectedCandidate,
                     onApplySelectedFeatures = vm::applySelectedFeatures,
                     onApplyFlashSelectedHolds = vm::applyFlashSelectedHolds,
-                    onDismissDetectionPicker = vm::dismissDetectionPicker,
+                    onDismissSelectionMode = vm::dismissSelectionMode,
                     onExtractVideoFrame = vm::extractVideoFrameAsBackground
                 )
                 2 -> {
