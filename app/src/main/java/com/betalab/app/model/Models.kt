@@ -59,6 +59,25 @@ data class DetectedRouteCandidate(
     val holds: List<Hold>
 )
 
+data class ImageEditParams(
+    val left: Float = 0f,
+    val top: Float = 0f,
+    val right: Float = 1f,
+    val bottom: Float = 1f,
+    val rotationDeg: Int = 0,
+    val brightness: Float = 0f,
+    val contrast: Float = 1f
+) {
+    val isDefault: Boolean
+        get() = left <= 0.005f &&
+            top <= 0.005f &&
+            right >= 0.995f &&
+            bottom >= 0.995f &&
+            ((rotationDeg % 360) == 0) &&
+            kotlin.math.abs(brightness) < 0.5f &&
+            kotlin.math.abs(contrast - 1f) < 0.01f
+}
+
 data class FullWallScanResult(
     val routes: List<DetectedRouteCandidate>,
     val features: List<Hold>

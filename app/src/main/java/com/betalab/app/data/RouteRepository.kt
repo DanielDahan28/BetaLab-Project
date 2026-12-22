@@ -3,7 +3,11 @@ package com.betalab.app.data
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
 import android.graphics.Matrix
+import android.graphics.Paint
 import android.media.ExifInterface
 import android.net.Uri
 import com.betalab.app.model.BetaLabDatabase
@@ -12,13 +16,16 @@ import com.betalab.app.model.ClimbingRoute
 import com.betalab.app.model.Hold
 import com.betalab.app.model.HoldRole
 import com.betalab.app.model.HoldShape
+import com.betalab.app.model.ImageEditParams
 import com.betalab.app.model.RouteStatus
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
 import java.io.FileOutputStream
 import java.util.UUID
+import kotlin.math.abs
 import kotlin.math.max
+import kotlin.math.roundToInt
 
 class RouteRepository(private val context: Context) {
 
@@ -82,47 +89,88 @@ class RouteRepository(private val context: Context) {
         }.getOrNull()
     }
 
-    fun importImageNormalized(sourceUri: Uri, maxEdgePx: Int = 1800): String? {
+    fun importImageNormalized(
+        sourceUri: Uri,
+        edit: ImageEditParams = ImageEditParams(),
+        maxEdgePx: Int = 1800
+    ): String? {
         return runCatching {
-            val orientation = context.contentResolver.openInputStream(sourceUri)?.use { inp ->
-                runCatching {
-                    ExifInterface(inp).getAttributeInt(
-                        ExifInterface.TAG_ORIENTATION,
-                        ExifInterface.ORIENTATION_NORMAL
+            // Decode slightly higher before cropping so a tight crop keeps crisp detail
+            val decodeMax = if (edit.isDefault) maxEdgePx else 2400
+            val oriented = loadBitmapFromUri(sourceUri, maxEdgePx = decodeMax)
+                ?: return@runCatching copyMediaToInternal(sourceUri, "img", "jpg")
+
+            // 1. User extra rotation (0/90/180/270)
+            val rotDeg = ((edit.rotationDeg % 360) + 360) % 360
+            val rotated = if (rotDeg != 0) {
+                val m = Matrix().apply { postRotate(rotDeg.toFloat()) }
+                val r = Bitmap.createBitmap(oriented, 0, 0, oriented.width, oriented.height, m, true)
+                if (r !== oriented) oriented.recycle()
+                r
+            } else oriented
+
+            // 2. Crop normalized rectangle
+            val rw = rotated.width
+            val rh = rotated.height
+            val cx = (edit.left.coerceIn(0f, 0.9f) * rw).roundToInt().coerceIn(0, rw - 1)
+            val cy = (edit.top.coerceIn(0f, 0.9f) * rh).roundToInt().coerceIn(0, rh - 1)
+            val cw = ((edit.right.coerceIn(edit.left + 0.05f, 1f) - edit.left.coerceIn(0f, 0.9f)) * rw)
+                .roundToInt().coerceIn(16, rw - cx)
+            val ch = ((edit.bottom.coerceIn(edit.top + 0.05f, 1f) - edit.top.coerceIn(0f, 0.9f)) * rh)
+                .roundToInt().coerceIn(16, rh - cy)
+
+            val cropped = if (cx > 0 || cy > 0 || cw < rw || ch < rh) {
+                val c = Bitmap.createBitmap(rotated, cx, cy, cw, ch)
+                if (c !== rotated) rotated.recycle()
+                c
+            } else rotated
+
+            // 3. Downscale if still larger than maxEdgePx
+            val maxCur = max(cropped.width, cropped.height)
+            val sized = if (maxCur > maxEdgePx) {
+                val scale = maxEdgePx.toFloat() / maxCur.toFloat()
+                val nw = (cropped.width * scale).roundToInt().coerceAtLeast(16)
+                val nh = (cropped.height * scale).roundToInt().coerceAtLeast(16)
+                val s = Bitmap.createScaledBitmap(cropped, nw, nh, true)
+                if (s !== cropped) cropped.recycle()
+                s
+            } else cropped
+
+            // 4. Optional brightness & contrast adjustment
+            val finalBmp = if (abs(edit.brightness) >= 0.5f || abs(edit.contrast - 1f) >= 0.01f) {
+                val outBmp = Bitmap.createBitmap(sized.width, sized.height, Bitmap.Config.ARGB_8888)
+                val canvas = Canvas(outBmp)
+                val c = edit.contrast.coerceIn(0.7f, 1.5f)
+                val t = (1f - c) * 128f + edit.brightness.coerceIn(-45f, 45f)
+                val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    colorFilter = ColorMatrixColorFilter(
+                        ColorMatrix(
+                            floatArrayOf(
+                                c, 0f, 0f, 0f, t,
+                                0f, c, 0f, 0f, t,
+                                0f, 0f, c, 0f, t,
+                                0f, 0f, 0f, 1f, 0f
+                            )
+                        )
                     )
-                }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
-            } ?: ExifInterface.ORIENTATION_NORMAL
-
-            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            context.contentResolver.openInputStream(sourceUri)?.use { inp ->
-                BitmapFactory.decodeStream(inp, null, bounds)
-            }
-            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
-                return@runCatching copyMediaToInternal(sourceUri, "img", "jpg")
-            }
-
-            var sampleSize = 1
-            val longest = max(bounds.outWidth, bounds.outHeight)
-            while (longest / (sampleSize * 2) >= maxEdgePx) {
-                sampleSize *= 2
-            }
-
-            val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
-            val decoded = context.contentResolver.openInputStream(sourceUri)?.use { inp ->
-                BitmapFactory.decodeStream(inp, null, opts)
-            } ?: return@runCatching null
-
-            val rotated = applyExifOrientation(decoded, orientation)
-            if (rotated !== decoded) decoded.recycle()
+                }
+                canvas.drawBitmap(sized, 0f, 0f, paint)
+                sized.recycle()
+                outBmp
+            } else sized
 
             val dir = File(context.filesDir, "media").apply { mkdirs() }
             val outFile = File(dir, "img_${UUID.randomUUID()}.jpg")
             FileOutputStream(outFile).use { out ->
-                rotated.compress(Bitmap.CompressFormat.JPEG, 92, out)
+                finalBmp.compress(Bitmap.CompressFormat.JPEG, 93, out)
             }
-            rotated.recycle()
+            finalBmp.recycle()
             Uri.fromFile(outFile).toString()
         }.getOrNull()
+    }
+
+    fun loadBitmapFromUri(uri: Uri, maxEdgePx: Int = 1400): Bitmap? {
+        return loadBitmapFromUriString(uri.toString(), maxEdgePx = maxEdgePx)
     }
 
     fun loadBitmapFromUriString(uriStr: String, maxEdgePx: Int = 1600): Bitmap? {

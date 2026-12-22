@@ -139,7 +139,8 @@ fun DrawScope.drawWallWithHighlightedHolds(
     selectedHoldId: String?,
     spotlightMode: Boolean,
     showStepBadges: Boolean = true,
-    bgDimFactor: Float = 0.48f
+    bgDimFactor: Float = 0.48f,
+    markedForDeleteIds: Set<String> = emptySet()
 ) {
     val dstW = size.width.toInt().coerceAtLeast(1)
     val dstH = size.height.toInt().coerceAtLeast(1)
@@ -211,20 +212,36 @@ fun DrawScope.drawWallWithHighlightedHolds(
             }
         }
 
-        // 2c. Crisp highlight rim, start/finish tape & step badge for each real hold
+        // 2c. Crisp highlight rim (or red batch-delete overlay), start/finish tape & optional step badge
+        val deleteDash = PathEffect.dashPathEffect(floatArrayOf(10f, 6f), 0f)
         for ((hold, path) in holdPaths) {
             val isSel = hold.id == selectedHoldId
+            val isMarkedDel = hold.id in markedForDeleteIds
             val holdColor = parseHoldColor(hold.colorHex)
 
-            drawPath(
-                path = path,
-                color = if (isSel) Color.White else holdColor.lighten(0.45f),
-                style = Stroke(
-                    width = if (isSel) (unit * 0.9f).coerceAtLeast(3f) else (unit * 0.55f).coerceAtLeast(2f),
-                    join = StrokeJoin.Round,
-                    cap = StrokeCap.Round
+            if (isMarkedDel) {
+                drawPath(path = path, color = Color(0x66EF4444))
+                drawPath(
+                    path = path,
+                    color = Color(0xFFFF3B30),
+                    style = Stroke(
+                        width = (unit * 1.15f).coerceAtLeast(3.5f),
+                        pathEffect = deleteDash,
+                        join = StrokeJoin.Round,
+                        cap = StrokeCap.Round
+                    )
                 )
-            )
+            } else {
+                drawPath(
+                    path = path,
+                    color = if (isSel) Color.White else holdColor.lighten(0.45f),
+                    style = Stroke(
+                        width = if (isSel) (unit * 0.9f).coerceAtLeast(3f) else (unit * 0.55f).coerceAtLeast(2f),
+                        join = StrokeJoin.Round,
+                        cap = StrokeCap.Round
+                    )
+                )
+            }
 
             // Compute top-right corner of contour bounding box for neat badge placement
             var minY = Float.MAX_VALUE
@@ -259,17 +276,19 @@ fun DrawScope.drawWallWithHighlightedHolds(
                     (maxX + badgeRadius * 0.35f).coerceAtMost(size.width - badgeRadius),
                     (minY - badgeRadius * 0.25f).coerceAtLeast(badgeRadius)
                 )
-                drawStepBadge(badgeCenter, badgeRadius, hold.stepOrder, hold.note.isNotBlank())
+                drawStepBadge(badgeCenter, badgeRadius, hold.stepOrder, hold.note.isNotBlank(), isMarkedDelete = isMarkedDel)
             }
         }
     }
 
     // 3. Render any non-segmented fallback/demo holds using sculpted 3D reliefs
     for (hold in templateHolds) {
+        val isMarkedDel = hold.id in markedForDeleteIds
         drawSculptedHold(
             hold = hold,
             isSelected = hold.id == selectedHoldId,
-            showStepBadge = showStepBadges
+            showStepBadge = showStepBadges,
+            isMarkedDelete = isMarkedDel
         )
     }
 }
@@ -278,15 +297,20 @@ private fun DrawScope.drawStepBadge(
     center: Offset,
     radius: Float,
     stepOrder: Int,
-    hasNote: Boolean
+    hasNote: Boolean,
+    isMarkedDelete: Boolean = false
 ) {
     drawCircle(
-        color = Color(0xE80F1419),
+        color = if (isMarkedDelete) Color(0xFFDC2626) else Color(0xE80F1419),
         radius = radius,
         center = center
     )
     drawCircle(
-        color = if (hasNote) Color(0xFFFF7A3D) else Color(0xFF94A3B8),
+        color = when {
+            isMarkedDelete -> Color.White
+            hasNote -> Color(0xFFFF7A3D)
+            else -> Color(0xFF94A3B8)
+        },
         radius = radius,
         center = center,
         style = Stroke(width = (radius * 0.15f).coerceAtLeast(2f))
@@ -401,7 +425,8 @@ private fun createHoldPath(shape: HoldShape, r: Float): Path {
 fun DrawScope.drawSculptedHold(
     hold: Hold,
     isSelected: Boolean,
-    showStepBadge: Boolean = true
+    showStepBadge: Boolean = true,
+    isMarkedDelete: Boolean = false
 ) {
     val cx = hold.x * size.width
     val cy = hold.y * size.height
@@ -413,7 +438,13 @@ fun DrawScope.drawSculptedHold(
         translate(cx, cy)
         rotate(hold.rotationDeg, pivot = Offset.Zero)
     }) {
-        if (isSelected) {
+        if (isMarkedDelete) {
+            drawPath(
+                path = path,
+                color = Color(0xBBFF3B30),
+                style = Stroke(width = (baseRadius * 0.28f).coerceAtLeast(5f))
+            )
+        } else if (isSelected) {
             drawPath(
                 path = path,
                 color = Color(0x8838BDF8),
@@ -503,7 +534,7 @@ fun DrawScope.drawSculptedHold(
     if (showStepBadge) {
         val badgeRadius = (baseRadius * 0.48f).coerceIn(14f, 32f)
         val badgeCenter = Offset(cx + baseRadius * 0.85f, cy - baseRadius * 0.85f)
-        drawStepBadge(badgeCenter, badgeRadius, hold.stepOrder, hold.note.isNotBlank())
+        drawStepBadge(badgeCenter, badgeRadius, hold.stepOrder, hold.note.isNotBlank(), isMarkedDelete = isMarkedDelete)
     }
 }
 

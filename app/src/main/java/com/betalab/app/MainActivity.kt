@@ -86,11 +86,12 @@ fun BetaLabApp(vm: BetaLabViewModel = viewModel()) {
                 0 -> RoutesScreen(
                     routes = db.routes,
                     selectedRouteId = selectedRoute?.id,
+                    loadPreviewBitmap = vm::loadPreviewBitmap,
                     onSelectAndOpenRoute = { id ->
                         vm.selectRoute(id)
                         currentTab = 1
                     },
-                    onAddRoute = { name, location, grade, angle, date, status, notes, img, vid, flashAllHolds ->
+                    onAddRoute = { name, location, grade, angle, date, status, notes, img, vid, imgEdit, flashAllHolds ->
                         vm.addRoute(
                             name = name,
                             location = location,
@@ -101,6 +102,7 @@ fun BetaLabApp(vm: BetaLabViewModel = viewModel()) {
                             notes = notes,
                             pickedImageUri = img,
                             pickedVideoUri = vid,
+                            imageEdit = imgEdit,
                             flashAllHoldsMode = flashAllHolds
                         ) { _, hasImage ->
                             if (hasImage) {
@@ -114,10 +116,13 @@ fun BetaLabApp(vm: BetaLabViewModel = viewModel()) {
                     route = selectedRoute,
                     detectionState = detectionState,
                     loadWallBitmap = vm::loadWallBitmap,
+                    loadPreviewBitmap = vm::loadPreviewBitmap,
                     onAddHoldSmart = vm::addHoldSmart,
                     onUpdateHold = vm::updateHold,
                     onDeleteHold = vm::deleteHold,
-                    onAttachImage = { routeId, uri -> vm.attachImageToRoute(routeId, uri, autoScan = true) },
+                    onDeleteHolds = vm::deleteHolds,
+                    onAttachImage = { routeId, uri, edit -> vm.attachImageToRoute(routeId, uri, edit = edit, autoScan = true) },
+                    onCropExistingImage = vm::cropExistingRouteImage,
                     onAttachVideo = vm::attachVideoToRoute,
                     onScanRoutes = vm::scanRoutesInImage,
                     onScanWallFeatures = vm::scanWallFeaturesInImage,

@@ -14,6 +14,8 @@ import com.betalab.app.model.DetectedRouteCandidate
 import com.betalab.app.model.Hold
 import com.betalab.app.model.HoldRole
 import com.betalab.app.model.HoldShape
+import com.betalab.app.model.ImageEditParams
+import com.betalab.app.model.NormPoint
 import com.betalab.app.model.RouteStatus
 import com.betalab.app.vision.RouteDetector
 import kotlinx.coroutines.Dispatchers
@@ -110,11 +112,12 @@ class BetaLabViewModel(application: Application) : AndroidViewModel(application)
         notes: String,
         pickedImageUri: Uri?,
         pickedVideoUri: Uri?,
+        imageEdit: ImageEditParams = ImageEditParams(),
         flashAllHoldsMode: Boolean = false,
         onCreated: ((routeId: String, hasImage: Boolean) -> Unit)? = null
     ) {
         viewModelScope.launch(Dispatchers.IO) {
-            val savedImage = pickedImageUri?.let { repo.importImageNormalized(it) }
+            val savedImage = pickedImageUri?.let { repo.importImageNormalized(it, edit = imageEdit) }
             val savedVideo = pickedVideoUri?.let { uri ->
                 val persisted = runCatching {
                     getApplication<Application>().contentResolver.takePersistableUriPermission(
@@ -184,18 +187,77 @@ class BetaLabViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun attachImageToRoute(routeId: String, imageUri: Uri, autoScan: Boolean = true) {
+    fun attachImageToRoute(
+        routeId: String,
+        imageUri: Uri,
+        edit: ImageEditParams = ImageEditParams(),
+        autoScan: Boolean = true
+    ) {
         viewModelScope.launch(Dispatchers.IO) {
-            val saved = repo.importImageNormalized(imageUri)
+            val saved = repo.importImageNormalized(imageUri, edit = edit)
             if (saved != null) {
                 withContext(Dispatchers.Main) {
-                    updateRouteById(routeId, immediateSave = true) { it.copy(imageUri = saved) }
+                    updateRouteById(routeId, immediateSave = true) { it.copy(imageUri = saved, holds = emptyList()) }
                     if (autoScan) {
                         scanRoutesInImage(routeId, saved)
                     }
                 }
             }
         }
+    }
+
+    /**
+     * Crops/edits the route's existing photo.
+     * - If rescan == true: clears old holds and runs automatic detection on the cropped region.
+     * - If rescan == false & rotationDeg == 0: remaps existing hold centroids & contours accurately into the crop box!
+     */
+    fun cropExistingRouteImage(
+        routeId: String,
+        edit: ImageEditParams,
+        rescan: Boolean
+    ) {
+        val current = _db.value.routes.firstOrNull { it.id == routeId } ?: return
+        val srcStr = current.imageUri ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val saved = repo.importImageNormalized(Uri.parse(srcStr), edit = edit)
+            if (saved != null) {
+                withContext(Dispatchers.Main) {
+                    updateRouteById(routeId, immediateSave = true) { route ->
+                        val nextHolds = if (rescan || (edit.rotationDeg % 360) != 0) {
+                            emptyList()
+                        } else {
+                            val wSpan = (edit.right - edit.left).coerceAtLeast(0.05f)
+                            val hSpan = (edit.bottom - edit.top).coerceAtLeast(0.05f)
+                            val remapped = route.holds.mapNotNull { h ->
+                                val nx = (h.x - edit.left) / wSpan
+                                val ny = (h.y - edit.top) / hSpan
+                                if (nx !in 0f..1f || ny !in 0f..1f) return@mapNotNull null
+                                val newContour = h.contour.map { pt ->
+                                    NormPoint(
+                                        x = ((pt.x - edit.left) / wSpan).coerceIn(0.002f, 0.998f),
+                                        y = ((pt.y - edit.top) / hSpan).coerceIn(0.002f, 0.998f)
+                                    )
+                                }
+                                h.copy(
+                                    x = nx.coerceIn(0.01f, 0.99f),
+                                    y = ny.coerceIn(0.01f, 0.99f),
+                                    contour = newContour
+                                )
+                            }
+                            renumberHolds(remapped)
+                        }
+                        route.copy(imageUri = saved, holds = nextHolds)
+                    }
+                    if (rescan) {
+                        scanRoutesInImage(routeId, saved)
+                    }
+                }
+            }
+        }
+    }
+
+    fun loadPreviewBitmap(uri: Uri): Bitmap? {
+        return repo.loadBitmapFromUri(uri, maxEdgePx = 1400)
     }
 
     /**
@@ -494,9 +556,24 @@ class BetaLabViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    private fun renumberHolds(holds: List<Hold>): List<Hold> {
+        return holds
+            .sortedBy { it.stepOrder }
+            .mapIndexed { idx, h -> h.copy(stepOrder = idx + 1) }
+    }
+
     fun deleteHold(routeId: String, holdId: String) {
         updateRouteById(routeId, immediateSave = true) { route ->
-            route.copy(holds = route.holds.filterNot { it.id == holdId })
+            val remaining = route.holds.filterNot { it.id == holdId }
+            route.copy(holds = renumberHolds(remaining))
+        }
+    }
+
+    fun deleteHolds(routeId: String, holdIds: Set<String>) {
+        if (holdIds.isEmpty()) return
+        updateRouteById(routeId, immediateSave = true) { route ->
+            val remaining = route.holds.filterNot { it.id in holdIds }
+            route.copy(holds = renumberHolds(remaining))
         }
     }
 

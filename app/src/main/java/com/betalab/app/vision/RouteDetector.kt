@@ -19,12 +19,14 @@ import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 /**
- * High-resolution on-device climbing route & hold detector (pure Kotlin):
- * 1. Scans at 680px max edge with O(N) separable morphological filters so tiny footholds are captured
- * 2. Two-tier HSV hysteresis (strong vivid core + relaxed chalky/edge neighborhood)
- * 3. Spatial clustering splits multiple same-color routes separated by gaps on the wall
- * 4. Strict border/margin/crash-pad rejection filters non-hold clutter around the frame
- * 5. Wall features / wooden volumes detector + Flash all-holds mode + high-res Magic Wand
+ * High-resolution on-device climbing CV engine (pure Kotlin):
+ * 1. 720px scan with O(N) separable morphology & chalk-aware 2-tier HSV hysteresis
+ * 2. Two-stage route separation: tighter spatial clustering + linear/continuous path decomposition
+ *    (splits multiple same-color routes even when bridged or parallel, without splitting diagonal/S-curves)
+ * 3. Rebuilt Wall Features (Volumes) detector:
+ *    - Inpaints plastic holds bolted on top of volumes so they never break volume continuity
+ *    - Local 5x7 block-median wall background handles uneven overhang gym lighting
+ *    - Multi-cue fusion (3D facet shading, warm wood shift, chalk contrast, Sobel edges) + closing + hole-fill
  */
 object RouteDetector {
 
@@ -49,7 +51,7 @@ object RouteDetector {
         val isStrong: Boolean
     )
 
-    private fun prepareScaledImage(bitmap: Bitmap, maxDim: Int = 680): ScaledImage {
+    private fun prepareScaledImage(bitmap: Bitmap, maxDim: Int = 720): ScaledImage {
         val srcW = bitmap.width.coerceAtLeast(1)
         val srcH = bitmap.height.coerceAtLeast(1)
         val scale = min(1f, maxDim.toFloat() / max(srcW, srcH).toFloat())
@@ -69,56 +71,64 @@ object RouteDetector {
     }
 
     /**
-     * Two-tier HSV classification:
-     * - Strong tier: vivid plastic hold pixels (rejects walls/wood/shadows)
-     * - Weak tier: chalk-dusted or anti-aliased small-hold pixels connected to strong cores
+     * Chalk-aware two-tier HSV classification:
+     * - Strong tier: vivid plastic hold pixels (clean rim/side of holds)
+     * - Weak tier: chalk-dusted holds (lower saturation + higher brightness) and shadowed/small edges
      */
     private fun classifyPixelTier(pixel: Int, hsv: FloatArray): PixelClass? {
         val r = Color.red(pixel)
         val g = Color.green(pixel)
         val b = Color.blue(pixel)
+        val maxC = max(r, max(g, b))
+        val minC = min(r, min(g, b))
+        val chroma = maxC - minC
+
         Color.RGBToHSV(r, g, b, hsv)
         val hue = hsv[0]
         val sat = hsv[1]
         val valB = hsv[2]
 
-        if (valB < 0.14f || sat < 0.19f) return null
+        // Reject pure shadows and completely neutral gray/white wall pixels
+        if (valB < 0.12f || sat < 0.14f || chroma < 16) return null
+
+        // Bright chalk-dusted pixels (valB >= 0.52) keep their hue even at lower saturation!
+        val chalkBoost = if (valB >= 0.52f && chroma >= 22) 0.05f else 0f
 
         return when {
             hue < 14f || hue >= 340f -> when {
-                sat >= 0.34f && valB >= 0.20f -> PixelClass(ColorFamily.RED, true)
-                sat >= 0.21f && valB >= 0.22f -> PixelClass(ColorFamily.RED, false)
+                sat >= 0.30f && valB >= 0.17f -> PixelClass(ColorFamily.RED, true)
+                sat >= (0.19f - chalkBoost) && valB >= 0.18f -> PixelClass(ColorFamily.RED, false)
                 else -> null
             }
             hue in 14f..36f -> when {
-                // Keep natural plywood/wooden volumes out of orange
-                sat >= 0.54f && valB >= 0.34f -> PixelClass(ColorFamily.ORANGE, true)
-                sat >= 0.38f && valB >= 0.34f -> PixelClass(ColorFamily.ORANGE, false)
+                // Keep natural plywood/wooden volumes out of orange strong tier
+                sat >= 0.52f && valB >= 0.32f -> PixelClass(ColorFamily.ORANGE, true)
+                sat >= (0.34f - chalkBoost) && valB >= 0.32f -> PixelClass(ColorFamily.ORANGE, false)
                 else -> null
             }
             hue in 36f..68f -> when {
-                sat >= 0.48f && valB >= 0.42f -> PixelClass(ColorFamily.YELLOW, true)
-                sat >= 0.32f && valB >= 0.42f -> PixelClass(ColorFamily.YELLOW, false)
+                sat >= 0.44f && valB >= 0.38f -> PixelClass(ColorFamily.YELLOW, true)
+                sat >= (0.28f - chalkBoost) && valB >= 0.38f -> PixelClass(ColorFamily.YELLOW, false)
                 else -> null
             }
-            hue in 68f..164f -> when {
-                sat >= 0.28f && valB >= 0.17f -> PixelClass(ColorFamily.GREEN, true)
-                sat >= 0.19f && valB >= 0.19f -> PixelClass(ColorFamily.GREEN, false)
+            hue in 68f..166f -> when {
+                sat >= 0.25f && valB >= 0.15f -> PixelClass(ColorFamily.GREEN, true)
+                sat >= (0.17f - chalkBoost) && valB >= 0.16f -> PixelClass(ColorFamily.GREEN, false)
                 else -> null
             }
-            hue in 164f..255f -> when {
-                sat >= 0.30f && valB >= 0.17f -> PixelClass(ColorFamily.BLUE, true)
-                sat >= 0.20f && valB >= 0.19f -> PixelClass(ColorFamily.BLUE, false)
+            hue in 166f..256f -> when {
+                sat >= 0.26f && valB >= 0.15f -> PixelClass(ColorFamily.BLUE, true)
+                sat >= (0.18f - chalkBoost) && valB >= 0.16f -> PixelClass(ColorFamily.BLUE, false)
                 else -> null
             }
-            hue in 255f..305f -> when {
-                sat >= 0.27f && valB >= 0.17f -> PixelClass(ColorFamily.PURPLE, true)
-                sat >= 0.19f && valB >= 0.19f -> PixelClass(ColorFamily.PURPLE, false)
+            hue in 256f..306f -> when {
+                sat >= 0.24f && valB >= 0.15f -> PixelClass(ColorFamily.PURPLE, true)
+                sat >= (0.17f - chalkBoost) && valB >= 0.16f -> PixelClass(ColorFamily.PURPLE, false)
                 else -> null
             }
-            hue in 305f..340f -> when {
-                sat >= 0.27f && valB >= 0.26f -> PixelClass(ColorFamily.PINK, true)
-                sat >= 0.19f && valB >= 0.26f -> PixelClass(ColorFamily.PINK, false)
+            hue in 306f..340f -> when {
+                sat >= 0.24f && valB >= 0.22f -> PixelClass(ColorFamily.PINK, true)
+                sat >= (0.17f - chalkBoost) && valB >= 0.22f -> PixelClass(ColorFamily.PINK, false)
                 else -> null
             }
             else -> null
@@ -126,13 +136,13 @@ object RouteDetector {
     }
 
     /**
-     * Full scan: spatially separated color routes + wall features/volumes.
+     * Full scan: spatially & linearly separated color routes + hold-inpainted wall features.
      */
     fun scanWallFull(bitmap: Bitmap): FullWallScanResult {
-        val img = prepareScaledImage(bitmap, maxDim = 680)
+        val img = prepareScaledImage(bitmap, maxDim = 720)
         val matTopY = detectMatTopY(img)
         val routes = detectRoutesFromScaled(img, matTopY)
-        val featImg = prepareScaledImage(bitmap, maxDim = 360)
+        val featImg = prepareScaledImage(bitmap, maxDim = 300)
         val features = detectWallFeaturesFromScaled(featImg, matTopY)
         return FullWallScanResult(
             routes = routes,
@@ -141,32 +151,30 @@ object RouteDetector {
     }
 
     /**
-     * Standalone wall-feature (wooden/matte volumes) scan.
+     * Standalone wall-feature (volumes) scan.
      */
     fun detectWallFeatures(bitmap: Bitmap): List<Hold> {
-        val img = prepareScaledImage(bitmap, maxDim = 360)
+        val img = prepareScaledImage(bitmap, maxDim = 300)
         val matTopY = detectMatTopY(img)
         return detectWallFeaturesFromScaled(img, matTopY)
     }
 
     /**
-     * Opt-in Flash mode: detects ALL holds on the wall (high-res chromatic + black/white + features)
-     * without dropping small holds, so the user can tap and pick the holds of their route.
+     * Opt-in Flash mode: detects ALL holds on the wall (high-res chromatic + black/white + features).
      */
     fun detectAllHoldsOnWall(bitmap: Bitmap): List<Hold> {
-        val img = prepareScaledImage(bitmap, maxDim = 680)
+        val img = prepareScaledImage(bitmap, maxDim = 720)
         val matTopY = detectMatTopY(img)
 
-        // Extract every valid chromatic hold (including isolated ones) for Flash mode
         val chromaticHolds = extractAllChromaticHolds(img, matTopY)
         val achromaticHolds = detectAchromaticHoldsFromScaled(img, matTopY, chromaticHolds)
-        val featImg = prepareScaledImage(bitmap, maxDim = 360)
+        val featImg = prepareScaledImage(bitmap, maxDim = 300)
         val features = detectWallFeaturesFromScaled(featImg, matTopY)
 
         val combined = mutableListOf<Hold>()
         combined.addAll(chromaticHolds)
         for (ah in achromaticHolds) {
-            if (combined.none { hypot(it.x - ah.x, it.y - ah.y) < 0.022f }) {
+            if (combined.none { hypot(it.x - ah.x, it.y - ah.y) < 0.020f }) {
                 combined.add(ah)
             }
         }
@@ -181,9 +189,6 @@ object RouteDetector {
         }
     }
 
-    /**
-     * Detects the horizontal boundary of the gym crash pad in the bottom 32% of the photo.
-     */
     private fun detectMatTopY(img: ScaledImage): Float? {
         val w = img.width
         val h = img.height
@@ -235,8 +240,8 @@ object RouteDetector {
     }
 
     /**
-     * Detects routes grouped by color AND spatially split when multiple routes of the same color
-     * appear on different regions of the wall.
+     * Detects routes grouped by color AND separated into distinct continuous bottom-to-top
+     * climbing paths whenever multiple routes share the same color.
      */
     private fun detectRoutesFromScaled(
         img: ScaledImage,
@@ -265,8 +270,8 @@ object RouteDetector {
             }
         }
 
-        val minFamilyStrongPixels = max(35, (totalPixels * 0.00022f).toInt())
-        val minHoldArea = max(14, (totalPixels * 0.000042f).toInt())
+        val minFamilyStrongPixels = max(25, (totalPixels * 0.00016f).toInt())
+        val minHoldArea = max(11, (totalPixels * 0.000030f).toInt())
         val maxHoldArea = (totalPixels * 0.075f).toInt()
         val closeRadius = if (max(w, h) >= 520) 2 else 1
 
@@ -296,17 +301,20 @@ object RouteDetector {
 
             if (comps.size < 2) continue
 
-            // Spatial clustering: split separate routes of the same color!
-            val spatialClusters = splitIntoSpatialRoutes(comps, w, h)
+            // Stage 1: Tighter spatial clustering (separates distant routes immediately)
+            val spatialGroups = splitIntoSpatialClusters(comps, h)
+            // Stage 2: Linear/continuous path decomposition (splits parallel/bridged same-color routes!)
+            val routeClusters = spatialGroups
+                .flatMap { group -> splitClusterIntoLinearRoutes(group, w, h, depth = 0) }
                 .filter { it.size >= 2 }
-                .sortedBy { cluster -> cluster.map { it.cx }.average() } // Left-to-right ordering
+                .sortedBy { cluster -> cluster.map { it.cx }.average() }
 
-            if (spatialClusters.isEmpty()) continue
+            if (routeClusters.isEmpty()) continue
 
-            spatialClusters.forEachIndexed { clusterIdx, cluster ->
+            routeClusters.forEachIndexed { clusterIdx, cluster ->
                 val sortedComps = cluster
                     .sortedByDescending { it.cy }
-                    .take(32)
+                    .take(36)
 
                 var sumR = 0L; var sumG = 0L; var sumB = 0L
                 for (c in sortedComps) {
@@ -315,7 +323,7 @@ object RouteDetector {
                 val n = sortedComps.size.coerceAtLeast(1)
                 val routeHex = rgbToHex((sumR / n).toInt(), (sumG / n).toInt(), (sumB / n).toInt())
 
-                val labelHe = when (spatialClusters.size) {
+                val labelHe = when (routeClusters.size) {
                     1 -> family.labelHe
                     2 -> if (clusterIdx == 0) "${family.labelHe} (שמאל)" else "${family.labelHe} (ימין)"
                     3 -> when (clusterIdx) {
@@ -361,17 +369,14 @@ object RouteDetector {
             }
         }
 
-        // Order routes by hold count descending, keeping prominent routes first
         return allCandidates.sortedByDescending { it.holds.size }
     }
 
     /**
-     * Splits holds of the same color family into distinct routes based on anisotropic spatial gaps.
-     * Two holds link into the same route if within ~0.20*H horizontally and ~0.30*H vertically.
+     * Stage 1: Tighter anisotropic spatial clustering (in image-height units).
      */
-    private fun splitIntoSpatialRoutes(
+    private fun splitIntoSpatialClusters(
         comps: List<BlobComponent>,
-        w: Int,
         h: Int
     ): List<List<BlobComponent>> {
         val n = comps.size
@@ -382,9 +387,9 @@ object RouteDetector {
         val q = ArrayDeque<Int>()
         val invH = 1f / h.coerceAtLeast(1).toFloat()
 
-        // Horizontal corridor tolerance (narrower so parallel routes separate) vs vertical reach
-        val maxDxH = 0.20f
-        val maxDyH = 0.30f
+        // Tighter horizontal corridor (0.16*H) separates neighboring same-color routes
+        val maxDxH = 0.16f
+        val maxDyH = 0.27f
 
         for (i in 0 until n) {
             if (visited[i]) continue
@@ -400,8 +405,7 @@ object RouteDetector {
                     val cv = comps[v]
                     val dxH = abs(cu.cx - cv.cx) * invH
                     val dyH = abs(cu.cy - cv.cy) * invH
-                    val normDist = hypot(dxH / maxDxH, dyH / maxDyH)
-                    if (normDist <= 1.0f) {
+                    if (hypot(dxH / maxDxH, dyH / maxDyH) <= 1.0f) {
                         visited[v] = true
                         q.add(v)
                     }
@@ -412,9 +416,203 @@ object RouteDetector {
         return clusters
     }
 
-    /**
-     * Extracts ALL chromatic holds (including singletons) at high resolution for Flash mode.
-     */
+    // -----------------------------------------------------------------
+    // Stage 2: Linear / Continuous Climbing-Path Decomposition
+    // Detects non-linear / multi-track blobs and splits them into clean
+    // bottom-to-top continuous routes via regularized K=2 line EM.
+    // -----------------------------------------------------------------
+    private data class TrackPoint(
+        val xh: Float, // X in image-height units
+        val yh: Float, // Y in image-height units (0..1)
+        val comp: BlobComponent
+    )
+
+    private fun fitXOfY(pts: List<TrackPoint>): Pair<Float, Float> {
+        val n = pts.size
+        if (n == 0) return 0f to 0.5f
+        var sumX = 0f; var sumY = 0f
+        for (p in pts) { sumX += p.xh; sumY += p.yh }
+        val mx = sumX / n
+        val my = sumY / n
+        var num = 0f; var den = 0f
+        for (p in pts) {
+            val dy = p.yh - my
+            num += dy * (p.xh - mx)
+            den += dy * dy
+        }
+        // Ridge regularization prevents 2-3 point groups from forming spurious near-horizontal bridges
+        val reg = if (n <= 3) 0.035f else 0.012f
+        val a = (num / (den + reg)).coerceIn(-1.15f, 1.15f)
+        val b = mx - a * my
+        return a to b
+    }
+
+    private fun trackCost(pts: List<TrackPoint>): Float {
+        val n = pts.size
+        if (n == 0) return 1f
+        if (n == 1) return 0.09f
+        val (a, b) = fitXOfY(pts)
+        var sqErr = 0f
+        for (p in pts) {
+            val err = p.xh - (a * p.yh + b)
+            sqErr += err * err
+        }
+        val rms = if (n > 2) {
+            sqrt(sqErr / (n - 1).toFloat())
+        } else {
+            sqrt(sqErr / n.toFloat()) + 0.025f
+        }
+        val ordered = pts.sortedByDescending { it.yh }
+        var maxJump = 0f
+        for (i in 0 until ordered.lastIndex) {
+            val j = hypot(ordered[i + 1].xh - ordered[i].xh, ordered[i + 1].yh - ordered[i].yh)
+            if (j > maxJump) maxJump = j
+        }
+        val jumpPenalty = max(0f, maxJump - 0.30f) * 0.65f
+        return rms + jumpPenalty
+    }
+
+    private fun parallelBandStats(pts: List<TrackPoint>): Pair<Float, Int> {
+        if (pts.size < 4) return 0f to 0
+        var minY = Float.MAX_VALUE; var maxY = -Float.MAX_VALUE
+        for (p in pts) {
+            if (p.yh < minY) minY = p.yh
+            if (p.yh > maxY) maxY = p.yh
+        }
+        val spanY = max(maxY - minY, 0.15f)
+        val bandH = spanY / 3.2f
+        var wideBands = 0
+        var maxBandDx = 0f
+        for (k in 0..3) {
+            val y0 = if (spanY > bandH) minY + k * (spanY - bandH) / 3f else minY
+            val y1 = y0 + bandH
+            var bMinX = Float.MAX_VALUE; var bMaxX = -Float.MAX_VALUE; var cnt = 0
+            for (p in pts) {
+                if (p.yh in y0..y1) {
+                    if (p.xh < bMinX) bMinX = p.xh
+                    if (p.xh > bMaxX) bMaxX = p.xh
+                    cnt++
+                }
+            }
+            if (cnt >= 2) {
+                val dx = bMaxX - bMinX
+                if (dx > maxBandDx) maxBandDx = dx
+                if (dx > 0.18f) wideBands++
+            }
+        }
+        return maxBandDx to wideBands
+    }
+
+    private fun splitClusterIntoLinearRoutes(
+        comps: List<BlobComponent>,
+        w: Int,
+        h: Int,
+        depth: Int
+    ): List<List<BlobComponent>> {
+        if (comps.size < 4 || depth >= 3) return listOf(comps)
+        val invH = 1f / h.coerceAtLeast(1).toFloat()
+        val tpts = comps.map { c -> TrackPoint(c.cx * invH, c.cy * invH, c) }
+
+        val (a0, b0) = fitXOfY(tpts)
+        var sqAll = 0f
+        for (p in tpts) {
+            val e = p.xh - (a0 * p.yh + b0)
+            sqAll += e * e
+        }
+        val rmsAll = sqrt(sqAll / tpts.size.toFloat())
+        val (maxBandDx, wideBands) = parallelBandStats(tpts)
+
+        // Single linear/diagonal/S-curve route has low RMS and narrow horizontal bands
+        val needsSplit = rmsAll > 0.075f ||
+            (wideBands >= 2 && maxBandDx > 0.19f) ||
+            (maxBandDx > 0.27f && rmsAll > 0.05f)
+        if (!needsSplit) return listOf(comps)
+
+        // Init 1: Largest X-valley gap (ideal for parallel routes)
+        val xSorted = tpts.sortedBy { it.xh }
+        var bestGap = -1f
+        var gapIdx = xSorted.size / 2
+        for (i in 1 until xSorted.size - 2) {
+            val g = xSorted[i + 1].xh - xSorted[i].xh
+            if (g > bestGap) { bestGap = g; gapIdx = i + 1 }
+        }
+        val init1 = xSorted.subList(0, gapIdx) to xSorted.subList(gapIdx, xSorted.size)
+        // Init 2: Left vs right of global regression line (ideal for parallel diagonal / V-routes)
+        val init2 = tpts.filter { it.xh < a0 * it.yh + b0 } to tpts.filter { it.xh >= a0 * it.yh + b0 }
+
+        var bestSplit: Pair<List<TrackPoint>, List<TrackPoint>>? = null
+        var bestCost = Float.MAX_VALUE
+
+        for ((ia, ib) in listOf(init1, init2)) {
+            if (ia.size < 2 || ib.size < 2) continue
+            var curA = ia
+            var curB = ib
+            for (iter in 0 until 10) {
+                val (laA, laB) = fitXOfY(curA)
+                val (lbA, lbB) = fitXOfY(curB)
+                val nextA = ArrayList<TrackPoint>(tpts.size)
+                val nextB = ArrayList<TrackPoint>(tpts.size)
+                for (hp in tpts) {
+                    val da = abs(hp.xh - (laA * hp.yh + laB))
+                    val db = abs(hp.xh - (lbA * hp.yh + lbB))
+                    var nna = 1f
+                    for (q in curA) {
+                        if (q === hp) continue
+                        val d = hypot(hp.xh - q.xh, (hp.yh - q.yh) * 0.75f)
+                        if (d < nna) nna = d
+                    }
+                    var nnb = 1f
+                    for (q in curB) {
+                        if (q === hp) continue
+                        val d = hypot(hp.xh - q.xh, (hp.yh - q.yh) * 0.75f)
+                        if (d < nnb) nnb = d
+                    }
+                    if (da * 0.65f + nna * 0.35f <= db * 0.65f + nnb * 0.35f) {
+                        nextA.add(hp)
+                    } else {
+                        nextB.add(hp)
+                    }
+                }
+                if (nextA.size < 2 || nextB.size < 2) break
+                curA = nextA
+                curB = nextB
+            }
+            if (curA.size < 2 || curB.size < 2) continue
+            val cost = (trackCost(curA) * curA.size + trackCost(curB) * curB.size) / tpts.size.toFloat()
+            if (cost < bestCost) {
+                bestCost = cost
+                bestSplit = curA to curB
+            }
+        }
+
+        val (finalA, finalB) = bestSplit ?: return listOf(comps)
+        val (laA, laB) = fitXOfY(finalA)
+        val (lbA, lbB) = fitXOfY(finalB)
+
+        val yLo = max(finalA.minOf { it.yh }, finalB.minOf { it.yh })
+        val yHi = min(finalA.maxOf { it.yh }, finalB.maxOf { it.yh })
+        val trackSep = if (yHi > yLo) {
+            val midY = 0.5f * (yLo + yHi)
+            abs((laA * midY + laB) - (lbA * midY + lbB))
+        } else {
+            val meanXa = finalA.sumOf { it.xh.toDouble() }.toFloat() / finalA.size
+            val meanXb = finalB.sumOf { it.xh.toDouble() }.toFloat() / finalB.size
+            abs(meanXa - meanXb)
+        }
+
+        var sqA = 0f; for (p in finalA) { val e = p.xh - (laA * p.yh + laB); sqA += e * e }
+        var sqB = 0f; for (p in finalB) { val e = p.xh - (lbA * p.yh + lbB); sqB += e * e }
+        val combRms = sqrt((sqA + sqB) / tpts.size.toFloat())
+        val rmsDrop = (rmsAll - combRms) / max(rmsAll, 1e-5f)
+
+        return if (rmsDrop >= 0.35f && trackSep >= 0.13f) {
+            splitClusterIntoLinearRoutes(finalA.map { it.comp }, w, h, depth + 1) +
+                splitClusterIntoLinearRoutes(finalB.map { it.comp }, w, h, depth + 1)
+        } else {
+            listOf(comps)
+        }
+    }
+
     private fun extractAllChromaticHolds(img: ScaledImage, matTopY: Float?): List<Hold> {
         val w = img.width
         val h = img.height
@@ -439,13 +637,13 @@ object RouteDetector {
             }
         }
 
-        val minHoldArea = max(14, (totalPixels * 0.000042f).toInt())
+        val minHoldArea = max(11, (totalPixels * 0.000030f).toInt())
         val maxHoldArea = (totalPixels * 0.075f).toInt()
         val closeRadius = if (max(w, h) >= 520) 2 else 1
         val holds = mutableListOf<Hold>()
 
         for (family in ColorFamily.entries) {
-            if ((strongCounts[family] ?: 0) < 20) continue
+            if ((strongCounts[family] ?: 0) < 16) continue
             val closed = erodeSep(dilateSep(weakMasks[family]!!, w, h, closeRadius), w, h, closeRadius)
             val comps = extractComponents(
                 mask = closed,
@@ -461,7 +659,7 @@ object RouteDetector {
                 strictBorderFilter = true,
                 requireStrongCore = true
             )
-            for (comp in comps.take(40)) {
+            for (comp in comps.take(45)) {
                 val hex = rgbToHex(comp.avgR, comp.avgG, comp.avgB)
                 val normArea = comp.area.toFloat() / totalPixels.toFloat()
                 holds.add(
@@ -480,6 +678,221 @@ object RouteDetector {
             }
         }
         return holds
+    }
+
+    // -----------------------------------------------------------------
+    // Rebuilt Wall Features (Volumes) Detector:
+    // Handles chalk-dirty wooden/painted/matte volumes AND plastic holds
+    // bolted right on top of them!
+    // -----------------------------------------------------------------
+    private fun inpaintPlasticHolds(img: ScaledImage): IntArray {
+        val w = img.width
+        val h = img.height
+        val total = w * h
+        val hsv = FloatArray(3)
+        val rawHold = BooleanArray(total)
+        for (i in 0 until total) {
+            if (classifyPixelTier(img.pixels[i], hsv)?.isStrong == true) {
+                rawHold[i] = true
+            }
+        }
+        // Dilate hold mask by 2px to also cover anti-aliased colored fringes around holds
+        val holdMask = dilateSep(rawHold, w, h, radius = 2)
+        val pixels = img.pixels.copyOf()
+        val valid = BooleanArray(total) { !holdMask[it] }
+
+        // Fast multi-pass diffusion fills bolted-hold cutouts with the underlying volume/wall color
+        val nextPixels = pixels.copyOf()
+        val nextValid = valid.copyOf()
+        for (pass in 0 until 18) {
+            var changed = false
+            for (y in 1 until h - 1) {
+                val row = y * w
+                for (x in 1 until w - 1) {
+                    val i = row + x
+                    if (valid[i]) continue
+                    var sr = 0; var sg = 0; var sb = 0; var cnt = 0
+                    val n1 = i - 1; val n2 = i + 1; val n3 = i - w; val n4 = i + w
+                    if (valid[n1]) { val p = pixels[n1]; sr += Color.red(p); sg += Color.green(p); sb += Color.blue(p); cnt++ }
+                    if (valid[n2]) { val p = pixels[n2]; sr += Color.red(p); sg += Color.green(p); sb += Color.blue(p); cnt++ }
+                    if (valid[n3]) { val p = pixels[n3]; sr += Color.red(p); sg += Color.green(p); sb += Color.blue(p); cnt++ }
+                    if (valid[n4]) { val p = pixels[n4]; sr += Color.red(p); sg += Color.green(p); sb += Color.blue(p); cnt++ }
+                    if (cnt > 0) {
+                        nextPixels[i] = Color.rgb(sr / cnt, sg / cnt, sb / cnt)
+                        nextValid[i] = true
+                        changed = true
+                    }
+                }
+            }
+            System.arraycopy(nextPixels, 0, pixels, 0, total)
+            System.arraycopy(nextValid, 0, valid, 0, total)
+            if (!changed) break
+        }
+        return pixels
+    }
+
+    private fun detectWallFeaturesFromScaled(
+        img: ScaledImage,
+        matTopY: Float?
+    ): List<Hold> {
+        val w = img.width
+        val h = img.height
+        val totalPixels = w * h
+        val maxYPixel = ((matTopY ?: 0.90f) * h).toInt().coerceIn(h / 2, h)
+
+        // Step 1: Inpaint plastic holds so holds bolted on volumes don't slice them apart
+        val cleanPixels = inpaintPlasticHolds(img)
+
+        // Step 2: Coarse 5x7 local background RGB grid (handles uneven lighting on overhangs!)
+        val gxN = 5
+        val gyN = 7
+        val cellW = w.toFloat() / gxN
+        val cellH = maxYPixel.toFloat() / gyN
+        val bgGridR = FloatArray(gxN * gyN) { 160f }
+        val bgGridG = FloatArray(gxN * gyN) { 160f }
+        val bgGridB = FloatArray(gxN * gyN) { 160f }
+
+        val rs = ArrayList<Int>(512)
+        val gs = ArrayList<Int>(512)
+        val bs = ArrayList<Int>(512)
+        for (gy in 0 until gyN) {
+            val y0 = (gy * cellH).toInt().coerceIn(0, maxYPixel - 1)
+            val y1 = ((gy + 1) * cellH).toInt().coerceIn(y0 + 1, maxYPixel)
+            for (gx in 0 until gxN) {
+                val x0 = (gx * cellW).toInt().coerceIn(0, w - 1)
+                val x1 = ((gx + 1) * cellW).toInt().coerceIn(x0 + 1, w)
+                rs.clear(); gs.clear(); bs.clear()
+                var y = y0
+                while (y < y1) {
+                    val rowOff = y * w
+                    var x = x0
+                    while (x < x1) {
+                        val p = cleanPixels[rowOff + x]
+                        rs.add(Color.red(p)); gs.add(Color.green(p)); bs.add(Color.blue(p))
+                        x += 2
+                    }
+                    y += 2
+                }
+                if (rs.isNotEmpty()) {
+                    rs.sort(); gs.sort(); bs.sort()
+                    val m = rs.size / 2
+                    val idx = gy * gxN + gx
+                    bgGridR[idx] = rs[m].toFloat()
+                    bgGridG[idx] = gs[m].toFloat()
+                    bgGridB[idx] = bs[m].toFloat()
+                }
+            }
+        }
+
+        fun sampleLocalBg(x: Int, y: Int, out: FloatArray) {
+            val fx = ((x / cellW) - 0.5f).coerceIn(0f, (gxN - 1.001f))
+            val fy = ((y / cellH) - 0.5f).coerceIn(0f, (gyN - 1.001f))
+            val ix = fx.toInt(); val iy = fy.toInt()
+            val tx = fx - ix; val ty = fy - iy
+            val ix1 = min(gxN - 1, ix + 1); val iy1 = min(gyN - 1, iy + 1)
+            val i00 = iy * gxN + ix; val i10 = iy * gxN + ix1
+            val i01 = iy1 * gxN + ix; val i11 = iy1 * gxN + ix1
+            val w00 = (1f - tx) * (1f - ty); val w10 = tx * (1f - ty)
+            val w01 = (1f - tx) * ty; val w11 = tx * ty
+            out[0] = bgGridR[i00] * w00 + bgGridR[i10] * w10 + bgGridR[i01] * w01 + bgGridR[i11] * w11
+            out[1] = bgGridG[i00] * w00 + bgGridG[i10] * w10 + bgGridG[i01] * w01 + bgGridG[i11] * w11
+            out[2] = bgGridB[i00] * w00 + bgGridB[i10] * w10 + bgGridB[i01] * w01 + bgGridB[i11] * w11
+        }
+
+        // Step 3: Multi-cue feature mask (local shading + warm wood shift + chalk contrast + 3D Sobel edges)
+        val lumaArr = FloatArray(totalPixels) { i ->
+            val p = cleanPixels[i]
+            luma(Color.red(p), Color.green(p), Color.blue(p))
+        }
+        val interiorMask = BooleanArray(totalPixels)
+        val combinedMask = BooleanArray(totalPixels)
+        val bgTmp = FloatArray(3)
+
+        for (y in 2 until maxYPixel - 3) {
+            val rowOff = y * w
+            for (x in 2 until w - 2) {
+                val i = rowOff + x
+                val p = cleanPixels[i]
+                val r = Color.red(p); val g = Color.green(p); val b = Color.blue(p)
+                sampleLocalBg(x, y, bgTmp)
+                val br = bgTmp[0]; val bg = bgTmp[1]; val bb = bgTmp[2]
+                val bl = 0.299f * br + 0.587f * bg + 0.114f * bb
+
+                val dl = abs(lumaArr[i] - bl)
+                val drgb = sqrt((r - br) * (r - br) + (g - bg) * (g - bg) + (b - bb) * (b - bb))
+                // Natural wood/plywood has a warm (R - B) shift even when brightness matches gray wall or chalk
+                val warmShift = abs((r - b) - (br - bb))
+
+                val isInteriorCue = dl >= 20f || drgb >= 26f || warmShift >= 16f
+                if (isInteriorCue) {
+                    interiorMask[i] = true
+                    combinedMask[i] = true
+                } else {
+                    // Sobel gradient captures crisp 3D facet edges on same-color gray-on-gray volumes
+                    val gxE = -lumaArr[i - w - 1] + lumaArr[i - w + 1] -
+                        2f * lumaArr[i - 1] + 2f * lumaArr[i + 1] -
+                        lumaArr[i + w - 1] + lumaArr[i + w + 1]
+                    val gyE = -lumaArr[i - w - 1] - 2f * lumaArr[i - w] - lumaArr[i - w + 1] +
+                        lumaArr[i + w - 1] + 2f * lumaArr[i + w] + lumaArr[i + w + 1]
+                    val grad = hypot(gxE, gyE) * 0.25f
+                    if (grad >= 20f) {
+                        combinedMask[i] = true
+                    }
+                }
+            }
+        }
+
+        // Step 4: Strong morphological closing (bridges heavy chalk patches & facet transitions) + hole-fill
+        val closeR = max(4, (min(w, h) * 0.022f).roundToInt().coerceAtMost(8))
+        val closed = erodeSep(dilateSep(combinedMask, w, h, closeR), w, h, closeR)
+        val minFeatArea = max(140, (totalPixels * 0.0070f).toInt())
+        val maxFeatArea = (totalPixels * 0.26f).toInt()
+
+        val comps = extractComponents(
+            mask = closed,
+            strongMask = interiorMask,
+            pixels = cleanPixels,
+            w = w,
+            h = h,
+            maxYPixel = maxYPixel,
+            minArea = minFeatArea,
+            maxArea = maxFeatArea,
+            fallbackColorInt = Color.parseColor("#D97706"),
+            contourEps = 2.8f,
+            // Do NOT reject volumes touching left/right/top edges!
+            strictBorderFilter = false,
+            requireStrongCore = false,
+            allowLargerWidth = true
+        )
+
+        return comps
+            .filter { comp ->
+                val fill = comp.area.toFloat() / (comp.bboxW * comp.bboxH).coerceAtLeast(1).toFloat()
+                val aspect = max(comp.bboxW, comp.bboxH).toFloat() / min(comp.bboxW, comp.bboxH).coerceAtLeast(1).toFloat()
+                // Reject thin plywood panel seams & crash pads
+                fill >= 0.25f && aspect <= 4.5f &&
+                    !(comp.cy > maxYPixel - 8 && comp.bboxW > w * 0.42f) &&
+                    comp.strongRatio >= 0.22f
+            }
+            .sortedByDescending { it.area }
+            .take(12)
+            .sortedByDescending { it.cy }
+            .mapIndexed { idx, comp ->
+                Hold(
+                    id = "feat_${idx + 1}_${UUID.randomUUID().toString().take(4)}",
+                    x = (comp.cx / w.toFloat()).coerceIn(0.03f, 0.97f),
+                    y = (comp.cy / h.toFloat()).coerceIn(0.03f, 0.97f),
+                    role = HoldRole.HAND,
+                    shape = HoldShape.VOLUME,
+                    colorHex = "#D97706",
+                    rotationDeg = 0f,
+                    scale = 1.0f,
+                    stepOrder = idx + 1,
+                    note = "פיצ׳ר / ווליום קיר",
+                    contour = comp.contour,
+                    isWallFeature = true
+                )
+            }
     }
 
     private fun estimateWallBackgroundRgb(img: ScaledImage, matTopY: Float?): Triple<Int, Int, Int> {
@@ -516,80 +929,6 @@ object RouteDetector {
         return Triple(rs[mid], gs[mid], bs[mid])
     }
 
-    private fun detectWallFeaturesFromScaled(
-        img: ScaledImage,
-        matTopY: Float?
-    ): List<Hold> {
-        val w = img.width
-        val h = img.height
-        val totalPixels = w * h
-        val maxYPixel = ((matTopY ?: 0.90f) * h).toInt().coerceIn(h / 2, h)
-        val (bgR, bgG, bgB) = estimateWallBackgroundRgb(img, matTopY)
-        val bgLuma = luma(bgR, bgG, bgB)
-        val hsv = FloatArray(3)
-
-        val rawMask = BooleanArray(totalPixels)
-        for (y in 4 until maxYPixel - 4) {
-            val rowOff = y * w
-            for (x in 4 until w - 4) {
-                val i = rowOff + x
-                val p = img.pixels[i]
-                if (classifyPixelTier(p, hsv)?.isStrong == true) continue
-                val r = Color.red(p); val g = Color.green(p); val b = Color.blue(p)
-                val dl = abs(luma(r, g, b) - bgLuma)
-                val drgb = rgbDist(r, g, b, bgR, bgG, bgB)
-                if (dl >= 30f || drgb >= 38f) {
-                    rawMask[i] = true
-                }
-            }
-        }
-
-        val closed = erodeSep(dilateSep(rawMask, w, h, radius = 3), w, h, radius = 3)
-        val minFeatArea = max(180, (totalPixels * 0.0085f).toInt())
-        val maxFeatArea = (totalPixels * 0.22f).toInt()
-
-        val comps = extractComponents(
-            mask = closed,
-            strongMask = rawMask,
-            pixels = img.pixels,
-            w = w,
-            h = h,
-            maxYPixel = maxYPixel,
-            minArea = minFeatArea,
-            maxArea = maxFeatArea,
-            fallbackColorInt = Color.parseColor("#D97706"),
-            contourEps = 2.3f,
-            strictBorderFilter = true,
-            requireStrongCore = false,
-            allowLargerWidth = true
-        )
-
-        return comps
-            .filter { comp ->
-                val fill = comp.area.toFloat() / (comp.bboxW * comp.bboxH).coerceAtLeast(1).toFloat()
-                fill >= 0.28f
-            }
-            .sortedByDescending { it.area }
-            .take(10)
-            .sortedByDescending { it.cy }
-            .mapIndexed { idx, comp ->
-                Hold(
-                    id = "feat_${idx + 1}_${UUID.randomUUID().toString().take(4)}",
-                    x = (comp.cx / w.toFloat()).coerceIn(0.03f, 0.97f),
-                    y = (comp.cy / h.toFloat()).coerceIn(0.03f, 0.97f),
-                    role = HoldRole.HAND,
-                    shape = HoldShape.VOLUME,
-                    colorHex = "#D97706",
-                    rotationDeg = 0f,
-                    scale = 1.0f,
-                    stepOrder = idx + 1,
-                    note = "פיצ׳ר / ווליום קיר",
-                    contour = comp.contour,
-                    isWallFeature = true
-                )
-            }
-    }
-
     private fun detectAchromaticHoldsFromScaled(
         img: ScaledImage,
         matTopY: Float?,
@@ -617,7 +956,7 @@ object RouteDetector {
             }
         }
 
-        val minArea = max(16, (totalPixels * 0.000055f).toInt())
+        val minArea = max(14, (totalPixels * 0.000042f).toInt())
         val maxArea = (totalPixels * 0.0085f).toInt()
         val results = mutableListOf<Hold>()
 
@@ -640,10 +979,10 @@ object RouteDetector {
                 strictBorderFilter = true,
                 requireStrongCore = false
             )
-            for (c in comps.take(28)) {
+            for (c in comps.take(30)) {
                 val nx = (c.cx / w.toFloat()).coerceIn(0.02f, 0.98f)
                 val ny = (c.cy / h.toFloat()).coerceIn(0.02f, 0.98f)
-                if (existingChromatic.none { hypot(it.x - nx, it.y - ny) < 0.022f }) {
+                if (existingChromatic.none { hypot(it.x - nx, it.y - ny) < 0.020f }) {
                     val normArea = c.area.toFloat() / totalPixels.toFloat()
                     results.add(
                         Hold(
@@ -665,8 +1004,10 @@ object RouteDetector {
     }
 
     /**
-     * High-resolution Magic Wand: segments a single hold (even tiny footholds!) or large wall volume
-     * at normalized tap coordinate (normX, normY).
+     * High-resolution Magic Wand:
+     * - For holds: chalk-tolerant flood fill at 640px
+     * - For features (featureMode = true): inpaints holds bolted on top so tapping a volume
+     *   sweeps across the entire volume cleanly!
      */
     fun detectHoldAtPoint(
         bitmap: Bitmap,
@@ -675,7 +1016,12 @@ object RouteDetector {
         nextStepOrder: Int,
         featureMode: Boolean = false
     ): Hold? {
-        val img = prepareScaledImage(bitmap, maxDim = if (featureMode) 420 else 640)
+        val rawImg = prepareScaledImage(bitmap, maxDim = if (featureMode) 360 else 640)
+        val img = if (featureMode) {
+            ScaledImage(rawImg.width, rawImg.height, inpaintPlasticHolds(rawImg))
+        } else {
+            rawImg
+        }
         val w = img.width
         val h = img.height
         val seedX = (normX * w).roundToInt().coerceIn(0, w - 1)
@@ -696,7 +1042,7 @@ object RouteDetector {
         val seedHsv = FloatArray(3)
         Color.RGBToHSV(seedR, seedG, seedB, seedHsv)
 
-        val radFraction = if (featureMode) 0.28f else 0.14f
+        val radFraction = if (featureMode) 0.30f else 0.14f
         val maxRad = (min(w, h) * radFraction).roundToInt().coerceIn(26, if (featureMode) 115 else 88)
         val winMinX = (seedX - maxRad).coerceAtLeast(0)
         val winMaxX = (seedX + maxRad).coerceAtMost(w - 1)
@@ -705,7 +1051,7 @@ object RouteDetector {
         val winW = winMaxX - winMinX + 1
         val winH = winMaxY - winMinY + 1
 
-        val isChromatic = !featureMode && seedHsv[1] >= 0.22f && seedHsv[2] >= 0.15f
+        val isChromatic = !featureMode && seedHsv[1] >= 0.20f && seedHsv[2] >= 0.14f
 
         val flood = runLocalFlood(
             img, winMinX, winMinY, winW, winH,
@@ -723,12 +1069,12 @@ object RouteDetector {
             featureMode = featureMode
         ) ?: return null
 
-        val morphRad = if (featureMode) 2 else 1
+        val morphRad = if (featureMode) 3 else 1
         val smoothed = fillHoles(erodeSep(dilateSep(flood.mask, winW, winH, morphRad), winW, winH, morphRad), winW, winH)
         val rawPts = traceOuterContour(smoothed, winW, winH)
         if (rawPts.size < 4) return null
 
-        val simplified = rdpClosed(rawPts, eps = if (featureMode) 2.2f else 1.3f)
+        val simplified = rdpClosed(rawPts, eps = if (featureMode) 2.5f else 1.3f)
         val normContour = simplified.map { (lx, ly) ->
             NormPoint(
                 x = ((winMinX + lx) / w.toFloat()).coerceIn(0.005f, 0.995f),
@@ -784,7 +1130,7 @@ object RouteDetector {
         featureMode: Boolean
     ): FloodResult? {
         val winTotal = winW * winH
-        val maxAllowed = (winTotal * if (featureMode) 0.58f else 0.48f).toInt()
+        val maxAllowed = (winTotal * if (featureMode) 0.62f else 0.48f).toInt()
         val localMask = BooleanArray(winTotal)
         val visited = BooleanArray(winTotal)
         val queue = ArrayDeque<Int>()
@@ -799,13 +1145,13 @@ object RouteDetector {
         var minLx = winW; var maxLx = 0; var minLy = winH; var maxLy = 0
         var hitLeft = false; var hitRight = false; var hitTop = false; var hitBottom = false
 
-        val hueTol = if (tight) 15f else 23f
-        val satTol = if (tight) 0.28f else 0.40f
-        val valTol = if (tight) 0.30f else 0.44f
-        val rgbChromaticTol = if (tight) 36f else 54f
+        val hueTol = if (tight) 16f else 25f
+        val satTol = if (tight) 0.30f else 0.46f
+        val valTol = if (tight) 0.34f else 0.50f
+        val rgbChromaticTol = if (tight) 38f else 58f
         val rgbAchromaticTol = when {
-            featureMode && !tight -> 42f
-            featureMode && tight -> 26f
+            featureMode && !tight -> 46f
+            featureMode && tight -> 28f
             tight -> 24f
             else -> 38f
         }
@@ -858,7 +1204,7 @@ object RouteDetector {
             }
         }
 
-        if (area < if (featureMode) 50 else 10) return null
+        if (area < if (featureMode) 45 else 9) return null
         val bordersTouched = (if (hitLeft) 1 else 0) + (if (hitRight) 1 else 0) +
             (if (hitTop) 1 else 0) + (if (hitBottom) 1 else 0)
         if (bordersTouched >= 3) return null
@@ -882,6 +1228,7 @@ object RouteDetector {
         val avgR: Int,
         val avgG: Int,
         val avgB: Int,
+        val strongRatio: Float,
         val contour: List<NormPoint>
     )
 
@@ -951,8 +1298,9 @@ object RouteDetector {
             val area = memberIndices.size
             if (area < minArea || area > maxArea) continue
 
-            // Hysteresis: reject faded wall noise that has no vivid core
-            if (requireStrongCore && strongCount < max(5, (area * 0.16f).toInt())) continue
+            val strongRatio = strongCount.toFloat() / area.toFloat()
+            // Chalk-friendly hysteresis: allows holds mostly covered in white chalk as long as a vivid rim exists
+            if (requireStrongCore && strongCount < max(4, (area * 0.09f).toInt())) continue
 
             val bw = maxX - minX + 1
             val bh = maxY - minY + 1
@@ -961,18 +1309,17 @@ object RouteDetector {
             val aspect = max(bw, bh).toFloat() / min(bw, bh).coerceAtLeast(1).toFloat()
             val fillRatio = area.toFloat() / (bw * bh).coerceAtLeast(1).toFloat()
 
-            // Strict border & margin clutter rejection (signs, banners, mats, clipped objects)
             if (strictBorderFilter) {
-                val touchesFrameEdge = minX <= 3 || maxX >= w - 4 || minY <= 3 || maxY >= maxYPixel - 3
+                val touchesFrameEdge = minX <= 2 || maxX >= w - 3 || minY <= 2 || maxY >= maxYPixel - 3
                 if (touchesFrameEdge) continue
 
-                val inOuterMargin = cx < w * 0.035f || cx > w * 0.965f || cy < h * 0.03f
-                if (inOuterMargin && (aspect > 2.2f || fillRatio < 0.48f)) continue
+                val inOuterMargin = cx < w * 0.032f || cx > w * 0.968f || cy < h * 0.025f
+                if (inOuterMargin && (aspect > 2.2f || fillRatio < 0.45f)) continue
             }
 
-            val maxDimFrac = if (allowLargerWidth) 0.58f else 0.44f
+            val maxDimFrac = if (allowLargerWidth) 0.65f else 0.44f
             if (bw > w * maxDimFrac || bh > h * maxDimFrac) continue
-            if (aspect > 5.5f && fillRatio < 0.28f) continue
+            if (aspect > 5.5f && fillRatio < 0.26f) continue
 
             val pad = 2
             val lw = bw + pad * 2
@@ -1018,6 +1365,7 @@ object RouteDetector {
                     avgR = avgR,
                     avgG = avgG,
                     avgB = avgB,
+                    strongRatio = strongRatio,
                     contour = normContour
                 )
             )
@@ -1025,9 +1373,6 @@ object RouteDetector {
         return results
     }
 
-    /**
-     * O(W*H) separable 1D box dilation (fast even at 680px resolution).
-     */
     private fun dilateSep(src: BooleanArray, w: Int, h: Int, radius: Int): BooleanArray {
         if (radius <= 0) return src
         val tmp = BooleanArray(w * h)
@@ -1060,9 +1405,6 @@ object RouteDetector {
         return out
     }
 
-    /**
-     * O(W*H) separable 1D box erosion.
-     */
     private fun erodeSep(src: BooleanArray, w: Int, h: Int, radius: Int): BooleanArray {
         if (radius <= 0) return src
         val tmp = BooleanArray(w * h)
@@ -1224,7 +1566,7 @@ object RouteDetector {
         val ratio = bw.toFloat() / bh.coerceAtLeast(1).toFloat()
         return when {
             normArea > 0.022f -> HoldShape.VOLUME
-            normArea < 0.0007f -> HoldShape.FOOTHOLD
+            normArea < 0.00065f -> HoldShape.FOOTHOLD
             ratio > 1.85f -> HoldShape.CRIMP
             ratio < 0.58f -> HoldShape.PINCH
             normArea > 0.0065f -> HoldShape.SLOPER

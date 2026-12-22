@@ -51,6 +51,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
 import com.betalab.app.model.*
+import com.betalab.app.ui.components.ImageCropDialog
 import com.betalab.app.ui.components.drawSelectableWallOverlay
 import com.betalab.app.ui.components.drawWallWithHighlightedHolds
 import com.betalab.app.ui.components.isPointInContour
@@ -68,10 +69,13 @@ fun SimulationScreen(
     route: ClimbingRoute?,
     detectionState: DetectionUiState,
     loadWallBitmap: (String) -> Bitmap?,
+    loadPreviewBitmap: (Uri) -> Bitmap?,
     onAddHoldSmart: (routeId: String, x: Float, y: Float, featureMode: Boolean, onResult: (Hold?) -> Unit) -> Unit,
     onUpdateHold: (routeId: String, Hold) -> Unit,
     onDeleteHold: (routeId: String, holdId: String) -> Unit,
-    onAttachImage: (routeId: String, Uri) -> Unit,
+    onDeleteHolds: (routeId: String, Set<String>) -> Unit,
+    onAttachImage: (routeId: String, Uri, ImageEditParams) -> Unit,
+    onCropExistingImage: (routeId: String, ImageEditParams, Boolean) -> Unit,
     onAttachVideo: (routeId: String, Uri) -> Unit,
     onScanRoutes: (routeId: String, imageUri: String) -> Unit,
     onScanWallFeatures: (routeId: String, imageUri: String) -> Unit,
@@ -185,7 +189,10 @@ fun SimulationScreen(
                 onAddHoldSmart = { x, y, featMode, cb -> onAddHoldSmart(route.id, x, y, featMode, cb) },
                 onUpdateHold = { onUpdateHold(route.id, it) },
                 onDeleteHold = { onDeleteHold(route.id, it) },
-                onAttachImage = { onAttachImage(route.id, it) },
+                loadPreviewBitmap = loadPreviewBitmap,
+                onDeleteHolds = { onDeleteHolds(route.id, it) },
+                onAttachImage = { uri, edit -> onAttachImage(route.id, uri, edit) },
+                onCropExistingImage = { edit, rescan -> onCropExistingImage(route.id, edit, rescan) },
                 onScanRoutes = { uri -> onScanRoutes(route.id, uri) },
                 onScanFeatures = { uri -> onScanWallFeatures(route.id, uri) },
                 onScanFlashAll = { uri -> onScanFlashAllHolds(route.id, uri) },
@@ -238,8 +245,11 @@ private fun HoldsEditorTab(
     onChangeDimFactor: (Float) -> Unit,
     onAddHoldSmart: (Float, Float, Boolean, (Hold?) -> Unit) -> Unit,
     onUpdateHold: (Hold) -> Unit,
+    loadPreviewBitmap: (Uri) -> Bitmap?,
     onDeleteHold: (String) -> Unit,
-    onAttachImage: (Uri) -> Unit,
+    onDeleteHolds: (Set<String>) -> Unit,
+    onAttachImage: (Uri, ImageEditParams) -> Unit,
+    onCropExistingImage: (ImageEditParams, Boolean) -> Unit,
     onScanRoutes: (String) -> Unit,
     onScanFeatures: (String) -> Unit,
     onScanFlashAll: (String) -> Unit,
@@ -258,6 +268,8 @@ private fun HoldsEditorTab(
 
     // Standard View/Edit state
     var isEditMode by remember(route.id) { mutableStateOf(false) }
+    var isMultiDeleteMode by remember(route.id) { mutableStateOf(false) }
+    var markedForDeleteIds by remember(route.id) { mutableStateOf(emptySet<String>()) }
     var featureWandMode by remember(route.id) { mutableStateOf(false) }
     var selectedHoldId by remember(route.id) { mutableStateOf<String?>(null) }
     var draggingHoldId by remember(route.id) { mutableStateOf<String?>(null) }
@@ -287,9 +299,12 @@ private fun HoldsEditorTab(
         panOffset = clampPan(panOffset, clamped, canvasSize)
     }
 
-    // Reset zoom when leaving a selection mode
+    // Clean up modes & zoom when entering/leaving a selection mode
     LaunchedEffect(selectionMode) {
-        if (selectionMode == InlineSelectionMode.NONE) {
+        if (selectionMode != InlineSelectionMode.NONE) {
+            isMultiDeleteMode = false
+            markedForDeleteIds = emptySet()
+        } else {
             zoomScale = 1f
             panOffset = Offset.Zero
         }
@@ -305,6 +320,7 @@ private fun HoldsEditorTab(
     // Fresh references for pointerInput lambdas
     val currentHolds by rememberUpdatedState(route.holds)
     val currentEditMode by rememberUpdatedState(isEditMode)
+    val currentMultiDelete by rememberUpdatedState(isMultiDeleteMode)
     val currentFeatureWand by rememberUpdatedState(featureWandMode)
     val currentSelectionMode by rememberUpdatedState(selectionMode)
     val currentFeatures by rememberUpdatedState(detectionState.detectedFeatures)
@@ -312,9 +328,12 @@ private fun HoldsEditorTab(
     val currentZoom by rememberUpdatedState(zoomScale)
     val currentPan by rememberUpdatedState(panOffset)
 
+    var pendingNewImageUri by remember(route.id) { mutableStateOf<Uri?>(null) }
+    var showCropExistingDialog by remember(route.id) { mutableStateOf(false) }
+
     val imagePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
-    ) { uri -> if (uri != null) onAttachImage(uri) }
+    ) { uri -> if (uri != null) pendingNewImageUri = uri }
 
     val wallAspectRatio = remember(wallImageBitmap) {
         if (wallImageBitmap != null && wallImageBitmap.height > 0) {
@@ -406,6 +425,13 @@ private fun HoldsEditorTab(
                 ) {
                     if (route.imageUri != null) {
                         AssistChip(
+                            onClick = { showCropExistingDialog = true },
+                            leadingIcon = {
+                                Icon(Icons.Rounded.Crop, contentDescription = null, tint = AccentOrange, modifier = Modifier.size(16.dp))
+                            },
+                            label = { Text("חתוך תמונה", fontSize = 12.sp) }
+                        )
+                        AssistChip(
                             onClick = { onScanFeatures(route.imageUri) },
                             leadingIcon = {
                                 Icon(Icons.Rounded.ChangeHistory, contentDescription = null, tint = AccentAmber, modifier = Modifier.size(16.dp))
@@ -425,7 +451,12 @@ private fun HoldsEditorTab(
                         selected = isEditMode,
                         onClick = {
                             isEditMode = !isEditMode
-                            if (!isEditMode) featureWandMode = false
+                            if (isEditMode) {
+                                isMultiDeleteMode = false
+                                markedForDeleteIds = emptySet()
+                            } else {
+                                featureWandMode = false
+                            }
                         },
                         leadingIcon = {
                             Icon(
@@ -436,6 +467,30 @@ private fun HoldsEditorTab(
                         },
                         label = { Text(if (isEditMode) "עריכה / מטה קסם" else "מצב צפייה", fontSize = 12.sp) }
                     )
+
+                    if (route.holds.isNotEmpty()) {
+                        FilterChip(
+                            selected = isMultiDeleteMode,
+                            onClick = {
+                                isMultiDeleteMode = !isMultiDeleteMode
+                                markedForDeleteIds = emptySet()
+                                if (isMultiDeleteMode) {
+                                    isEditMode = false
+                                    featureWandMode = false
+                                    selectedHoldId = null
+                                }
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    Icons.Rounded.DeleteSweep,
+                                    contentDescription = null,
+                                    tint = if (isMultiDeleteMode) DangerRed else TextSecondary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            },
+                            label = { Text("מחיקה מרובה", fontSize = 12.sp) }
+                        )
+                    }
 
                     if (isEditMode && route.imageUri != null) {
                         FilterChip(
@@ -454,6 +509,135 @@ private fun HoldsEditorTab(
                             },
                             label = { Text(if (spotlightMode) "הבלטה (אפור)" else "תמונה רגילה", fontSize = 12.sp) }
                         )
+                    }
+                }
+
+                // Inline Multi-Select Batch Delete Menu (when active)
+                if (isMultiDeleteMode) {
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = SurfaceDark),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(1.5.dp, DangerRed, RoundedCornerShape(14.dp))
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Icon(Icons.Rounded.DeleteSweep, contentDescription = null, tint = DangerRed, modifier = Modifier.size(18.dp))
+                                    Text(
+                                        "מחיקה מרובה (${markedForDeleteIds.size} נבחרו)",
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 14.sp,
+                                        color = TextPrimary
+                                    )
+                                }
+                                TextButton(
+                                    onClick = {
+                                        isMultiDeleteMode = false
+                                        markedForDeleteIds = emptySet()
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                ) { Text("סיום", fontSize = 12.sp) }
+                            }
+
+                            Text(
+                                "הקש על אחיזות בתמונה או על המספרים למטה לסימון למחיקה (המספור יתעדכן אוטומטית):",
+                                color = TextSecondary,
+                                fontSize = 12.sp
+                            )
+
+                            // Quick numbered chip menu for selecting overlapping/tiny holds easily
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                route.holds.sortedBy { it.stepOrder }.forEach { hold ->
+                                    val marked = hold.id in markedForDeleteIds
+                                    FilterChip(
+                                        selected = marked,
+                                        onClick = {
+                                            markedForDeleteIds = if (marked) {
+                                                markedForDeleteIds - hold.id
+                                            } else {
+                                                markedForDeleteIds + hold.id
+                                            }
+                                        },
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = DangerRed.copy(alpha = 0.28f),
+                                            selectedLabelColor = Color.White
+                                        ),
+                                        label = {
+                                            Text(
+                                                text = if (hold.isWallFeature) "#${hold.stepOrder} פיצ׳ר" else "#${hold.stepOrder}",
+                                                fontSize = 12.sp,
+                                                fontWeight = if (marked) FontWeight.Bold else FontWeight.Normal
+                                            )
+                                        }
+                                    )
+                                }
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                TextButton(
+                                    onClick = {
+                                        markedForDeleteIds = if (markedForDeleteIds.size == route.holds.size) {
+                                            emptySet()
+                                        } else {
+                                            route.holds.map { it.id }.toSet()
+                                        }
+                                    }
+                                ) {
+                                    Text(
+                                        if (markedForDeleteIds.size == route.holds.size) "נקה הכל" else "בחר הכל",
+                                        fontSize = 12.sp
+                                    )
+                                }
+
+                                Button(
+                                    onClick = {
+                                        val count = markedForDeleteIds.size
+                                        onDeleteHolds(markedForDeleteIds)
+                                        markedForDeleteIds = emptySet()
+                                        isMultiDeleteMode = false
+                                        selectedHoldId = null
+                                        Toast.makeText(
+                                            context,
+                                            "נמחקו $count אחיזות והמספור עודכן",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    },
+                                    enabled = markedForDeleteIds.isNotEmpty(),
+                                    colors = ButtonDefaults.buttonColors(containerColor = DangerRed),
+                                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                                ) {
+                                    Icon(Icons.Rounded.Delete, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text(
+                                        "מחק (${markedForDeleteIds.size})",
+                                        color = Color.White,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 12.sp
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -761,6 +945,7 @@ private fun HoldsEditorTab(
             selectionMode == InlineSelectionMode.PICK_FLASH -> AccentCyan
             selectionMode == InlineSelectionMode.PICK_FEATURES -> AccentAmber
             selectionMode == InlineSelectionMode.PICK_ROUTE -> AccentOrange
+            isMultiDeleteMode -> DangerRed
             isEditMode && featureWandMode -> AccentAmber
             isEditMode -> AccentOrange
             else -> BorderSubtle
@@ -772,7 +957,7 @@ private fun HoldsEditorTab(
                 .aspectRatio(wallAspectRatio)
                 .clip(RoundedCornerShape(16.dp))
                 .border(
-                    width = if (selectionMode != InlineSelectionMode.NONE || isEditMode) 2.dp else 1.dp,
+                    width = if (selectionMode != InlineSelectionMode.NONE || isEditMode || isMultiDeleteMode) 2.dp else 1.dp,
                     color = borderColor,
                     shape = RoundedCornerShape(16.dp)
                 )
@@ -847,7 +1032,15 @@ private fun HoldsEditorTab(
                                         hypot((h.x - nx) * canvasSize.width, (h.y - ny) * canvasSize.height) < effHitRadius
                                     }
 
-                                    if (hit != null) {
+                                    if (currentMultiDelete) {
+                                        if (hit != null) {
+                                            markedForDeleteIds = if (hit.id in markedForDeleteIds) {
+                                                markedForDeleteIds - hit.id
+                                            } else {
+                                                markedForDeleteIds + hit.id
+                                            }
+                                        }
+                                    } else if (hit != null) {
                                         selectedHoldId = hit.id
                                     } else if (currentEditMode) {
                                         onAddHoldSmart(nx, ny, currentFeatureWand) { created ->
@@ -895,6 +1088,7 @@ private fun HoldsEditorTab(
                                 InlineSelectionMode.PICK_ROUTE -> Unit
 
                                 InlineSelectionMode.NONE -> {
+                                    if (currentMultiDelete) return@detectTapGestures
                                     val existing = currentHolds.firstOrNull { h ->
                                         h.contour.size >= 3 && isPointInContour(nx, ny, h.contour)
                                     } ?: currentHolds.minByOrNull { h ->
@@ -1038,13 +1232,15 @@ private fun HoldsEditorTab(
                     }
 
                     InlineSelectionMode.NONE -> {
+                        // View mode hides step badges; Edit & Multi-Delete show them
                         drawWallWithHighlightedHolds(
                             wallBitmap = wallImageBitmap,
                             holds = route.holds,
                             selectedHoldId = selectedHoldId,
                             spotlightMode = spotlightMode,
-                            showStepBadges = true,
-                            bgDimFactor = bgDimFactor
+                            showStepBadges = isEditMode || isMultiDeleteMode,
+                            bgDimFactor = bgDimFactor,
+                            markedForDeleteIds = if (isMultiDeleteMode) markedForDeleteIds else emptySet()
                         )
                     }
                 }
@@ -1119,7 +1315,7 @@ private fun HoldsEditorTab(
         }
 
         // Hold Detail / Editor card (only in normal View/Edit mode)
-        if (selectionMode == InlineSelectionMode.NONE) {
+        if (selectionMode == InlineSelectionMode.NONE && !isMultiDeleteMode) {
             if (selectedHold != null) {
                 HoldDetailCard(
                     hold = selectedHold,
@@ -1157,6 +1353,42 @@ private fun HoldsEditorTab(
                 }
             }
         }
+    }
+
+    // Crop dialog right after uploading/replacing a wall photo
+    val newImg = pendingNewImageUri
+    if (newImg != null) {
+        ImageCropDialog(
+            imageUri = newImg,
+            loadBitmap = loadPreviewBitmap,
+            confirmLabel = "חתוך וזהה מסלולים",
+            skipLabel = "ללא חיתוך",
+            showRescanToggle = false,
+            onConfirm = { edit, _ ->
+                pendingNewImageUri = null
+                onAttachImage(newImg, edit)
+            },
+            onDismiss = { pendingNewImageUri = null }
+        )
+    }
+
+    // Crop dialog for editing/trimming the already-attached wall photo
+    val existingImgStr = route.imageUri
+    if (showCropExistingDialog && existingImgStr != null) {
+        ImageCropDialog(
+            imageUri = Uri.parse(existingImgStr),
+            loadBitmap = loadPreviewBitmap,
+            confirmLabel = "החל חיתוך",
+            skipLabel = null,
+            showRescanToggle = true,
+            onConfirm = { edit, rescan ->
+                showCropExistingDialog = false
+                if (!edit.isDefault) {
+                    onCropExistingImage(edit, rescan)
+                }
+            },
+            onDismiss = { showCropExistingDialog = false }
+        )
     }
 }
 

@@ -1,5 +1,6 @@
 package com.betalab.app.ui.screens
 
+import android.graphics.Bitmap
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -31,7 +32,9 @@ import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.betalab.app.model.ClimbingRoute
 import com.betalab.app.model.GradeOptions
+import com.betalab.app.model.ImageEditParams
 import com.betalab.app.model.RouteStatus
+import com.betalab.app.ui.components.ImageCropDialog
 import com.betalab.app.ui.components.drawDefaultClimbingWall
 import com.betalab.app.ui.components.drawSculptedHold
 import com.betalab.app.ui.theme.*
@@ -42,6 +45,7 @@ import java.time.LocalDate
 fun RoutesScreen(
     routes: List<ClimbingRoute>,
     selectedRouteId: String?,
+    loadPreviewBitmap: (Uri) -> Bitmap?,
     onSelectAndOpenRoute: (String) -> Unit,
     onAddRoute: (
         name: String,
@@ -53,6 +57,7 @@ fun RoutesScreen(
         notes: String,
         imageUri: Uri?,
         videoUri: Uri?,
+        imageEdit: ImageEditParams,
         flashAllHoldsMode: Boolean
     ) -> Unit,
     onDeleteRoute: (String) -> Unit
@@ -196,9 +201,10 @@ fun RoutesScreen(
 
     if (showAddDialog) {
         AddRouteDialog(
+            loadPreviewBitmap = loadPreviewBitmap,
             onDismiss = { showAddDialog = false },
-            onConfirm = { name, location, grade, angle, date, status, notes, img, vid, flashAllHolds ->
-                onAddRoute(name, location, grade, angle, date, status, notes, img, vid, flashAllHolds)
+            onConfirm = { name, location, grade, angle, date, status, notes, img, vid, imgEdit, flashAllHolds ->
+                onAddRoute(name, location, grade, angle, date, status, notes, img, vid, imgEdit, flashAllHolds)
                 showAddDialog = false
             }
         )
@@ -395,6 +401,7 @@ private fun RouteCard(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun AddRouteDialog(
+    loadPreviewBitmap: (Uri) -> Bitmap?,
     onDismiss: () -> Unit,
     onConfirm: (
         name: String,
@@ -406,6 +413,7 @@ private fun AddRouteDialog(
         notes: String,
         imageUri: Uri?,
         videoUri: Uri?,
+        imageEdit: ImageEditParams,
         flashAllHoldsMode: Boolean
     ) -> Unit
 ) {
@@ -416,13 +424,21 @@ private fun AddRouteDialog(
     var status by remember { mutableStateOf(RouteStatus.PROJECT) }
     var notes by remember { mutableStateOf("") }
     var pickedImage by remember { mutableStateOf<Uri?>(null) }
+    var pickedImageEdit by remember { mutableStateOf(ImageEditParams()) }
+    var showCropEditor by remember { mutableStateOf(false) }
     var pickedVideo by remember { mutableStateOf<Uri?>(null) }
     var flashAllHoldsMode by remember { mutableStateOf(false) }
     val today = remember { LocalDate.now().toString() }
 
     val imagePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
-    ) { uri -> if (uri != null) pickedImage = uri }
+    ) { uri ->
+        if (uri != null) {
+            pickedImage = uri
+            pickedImageEdit = ImageEditParams()
+            showCropEditor = true
+        }
+    }
 
     val videoPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -508,6 +524,23 @@ private fun AddRouteDialog(
                     }
                 }
 
+                // Edit / Crop Margins button right after picking a photo
+                if (pickedImage != null) {
+                    OutlinedButton(
+                        onClick = { showCropEditor = true },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Rounded.Crop, contentDescription = null, tint = AccentOrange, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            if (pickedImageEdit.isDefault) "ערוך וחתוך שוליים מהתמונה" else "עריכת חיתוך (התמונה חתוכה ✓)",
+                            color = if (pickedImageEdit.isDefault) TextPrimary else AccentOrange,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+
                 // Opt-in Flash All-Holds mode (explicitly OFF by default)
                 if (pickedImage != null) {
                     Surface(
@@ -555,7 +588,7 @@ private fun AddRouteDialog(
         confirmButton = {
             Button(
                 onClick = {
-                    onConfirm(name, location, grade, angle.toInt(), today, status, notes, pickedImage, pickedVideo, flashAllHoldsMode)
+                    onConfirm(name, location, grade, angle.toInt(), today, status, notes, pickedImage, pickedVideo, pickedImageEdit, flashAllHoldsMode)
                 },
                 colors = ButtonDefaults.buttonColors(containerColor = AccentOrange)
             ) {
@@ -566,4 +599,21 @@ private fun AddRouteDialog(
             TextButton(onClick = onDismiss) { Text("ביטול") }
         }
     )
+
+    val cropTarget = pickedImage
+    if (showCropEditor && cropTarget != null) {
+        ImageCropDialog(
+            imageUri = cropTarget,
+            initialEdit = pickedImageEdit,
+            loadBitmap = loadPreviewBitmap,
+            confirmLabel = "שמור חיתוך",
+            skipLabel = "ללא חיתוך",
+            showRescanToggle = false,
+            onConfirm = { edit, _ ->
+                pickedImageEdit = edit
+                showCropEditor = false
+            },
+            onDismiss = { showCropEditor = false }
+        )
+    }
 }
