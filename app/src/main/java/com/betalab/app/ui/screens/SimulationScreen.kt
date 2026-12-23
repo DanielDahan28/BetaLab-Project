@@ -55,6 +55,8 @@ import com.betalab.app.ui.components.ImageCropDialog
 import com.betalab.app.ui.components.drawSelectableWallOverlay
 import com.betalab.app.ui.components.drawWallWithHighlightedHolds
 import com.betalab.app.ui.components.isPointInContour
+import com.betalab.app.ui.components.isPointInSpotlightHold
+import com.betalab.app.ui.components.roleBorderColor
 import com.betalab.app.ui.components.parseHoldColor
 import com.betalab.app.ui.theme.*
 import com.betalab.app.viewmodel.DetectionUiState
@@ -70,7 +72,10 @@ fun SimulationScreen(
     detectionState: DetectionUiState,
     loadWallBitmap: (String) -> Bitmap?,
     loadPreviewBitmap: (Uri) -> Bitmap?,
-    onAddHoldSmart: (routeId: String, x: Float, y: Float, featureMode: Boolean, onResult: (Hold?) -> Unit) -> Unit,
+    onAddHoldSmart: (routeId: String, x: Float, y: Float, role: HoldRole, featureMode: Boolean, onResult: (Hold?) -> Unit) -> Unit,
+    onAddRingHold: (routeId: String, x: Float, y: Float, radius: Float, role: HoldRole, isFeature: Boolean) -> Hold,
+    onAddPolygonFeature: (routeId: String, List<NormPoint>, HoldRole, Boolean) -> Hold?,
+    onSaveRouteAsWall: (routeId: String, wallName: String, onDone: (Int) -> Unit) -> Unit,
     onUpdateHold: (routeId: String, Hold) -> Unit,
     onDeleteHold: (routeId: String, holdId: String) -> Unit,
     onDeleteHolds: (routeId: String, Set<String>) -> Unit,
@@ -105,7 +110,8 @@ fun SimulationScreen(
 
     var activeSubTab by remember { mutableIntStateOf(0) }
     var spotlightMode by remember(route.id) { mutableStateOf(true) }
-    var bgDimFactor by remember(route.id) { mutableFloatStateOf(0.45f) }
+    var bgDimFactor by remember(route.id) { mutableFloatStateOf(0.38f) }
+    var roleColorBorders by remember(route.id) { mutableStateOf(true) }
     val subTabs = listOf("תמונה ואחיזות", "וידאו ופריימים")
 
     // Switch back to image tab automatically when entering a scan/selection mode
@@ -183,13 +189,18 @@ fun SimulationScreen(
                 wallImageBitmap = wallImageBitmap,
                 detectionState = if (detectionState.routeId == route.id) detectionState else DetectionUiState(),
                 spotlightMode = spotlightMode,
+                roleColorBorders = roleColorBorders,
                 bgDimFactor = bgDimFactor,
                 onToggleSpotlight = { spotlightMode = !spotlightMode },
+                onToggleRoleBorders = { roleColorBorders = !roleColorBorders },
                 onChangeDimFactor = { bgDimFactor = it },
-                onAddHoldSmart = { x, y, featMode, cb -> onAddHoldSmart(route.id, x, y, featMode, cb) },
+                onAddHoldSmart = { x, y, role, featMode, cb -> onAddHoldSmart(route.id, x, y, role, featMode, cb) },
+                onAddRingHold = { x, y, rad, role, isFeat -> onAddRingHold(route.id, x, y, rad, role, isFeat) },
+                onAddPolygonFeature = { pts, role, isFeat -> onAddPolygonFeature(route.id, pts, role, isFeat) },
+                onSaveRouteAsWall = { wName, cb -> onSaveRouteAsWall(route.id, wName, cb) },
                 onUpdateHold = { onUpdateHold(route.id, it) },
-                onDeleteHold = { onDeleteHold(route.id, it) },
                 loadPreviewBitmap = loadPreviewBitmap,
+                onDeleteHold = { onDeleteHold(route.id, it) },
                 onDeleteHolds = { onDeleteHolds(route.id, it) },
                 onAttachImage = { uri, edit -> onAttachImage(route.id, uri, edit) },
                 onCropExistingImage = { edit, rescan -> onCropExistingImage(route.id, edit, rescan) },
@@ -233,6 +244,12 @@ fun SimulationScreen(
 // =====================================================================
 // SUB-TAB 1: FULL-CANVAS HOLDS, INLINE SELECTION MODES & PINCH/BUTTON ZOOM
 // =====================================================================
+private enum class EditAddTool(val labelHe: String) {
+    RING("טבעת שקופה"),
+    POLYGON("פוליגון פיצ׳ר"),
+    WAND("מטה קסם")
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun HoldsEditorTab(
@@ -240,10 +257,15 @@ private fun HoldsEditorTab(
     wallImageBitmap: ImageBitmap?,
     detectionState: DetectionUiState,
     spotlightMode: Boolean,
+    roleColorBorders: Boolean,
     bgDimFactor: Float,
     onToggleSpotlight: () -> Unit,
+    onToggleRoleBorders: () -> Unit,
     onChangeDimFactor: (Float) -> Unit,
-    onAddHoldSmart: (Float, Float, Boolean, (Hold?) -> Unit) -> Unit,
+    onAddHoldSmart: (Float, Float, HoldRole, Boolean, (Hold?) -> Unit) -> Unit,
+    onAddRingHold: (Float, Float, Float, HoldRole, Boolean) -> Hold,
+    onAddPolygonFeature: (List<NormPoint>, HoldRole, Boolean) -> Hold?,
+    onSaveRouteAsWall: (String, (Int) -> Unit) -> Unit,
     onUpdateHold: (Hold) -> Unit,
     loadPreviewBitmap: (Uri) -> Bitmap?,
     onDeleteHold: (String) -> Unit,
@@ -268,11 +290,16 @@ private fun HoldsEditorTab(
 
     // Standard View/Edit state
     var isEditMode by remember(route.id) { mutableStateOf(false) }
+    var editTool by remember(route.id) { mutableStateOf(EditAddTool.RING) }
+    var activeRole by remember(route.id) { mutableStateOf(HoldRole.HAND) }
+    var activeIsFeature by remember(route.id) { mutableStateOf(false) }
+    var lastRingRadius by remember { mutableFloatStateOf(0.042f) }
+    var draftPolygon by remember(route.id) { mutableStateOf(emptyList<NormPoint>()) }
     var isMultiDeleteMode by remember(route.id) { mutableStateOf(false) }
     var markedForDeleteIds by remember(route.id) { mutableStateOf(emptySet<String>()) }
-    var featureWandMode by remember(route.id) { mutableStateOf(false) }
     var selectedHoldId by remember(route.id) { mutableStateOf<String?>(null) }
     var draggingHoldId by remember(route.id) { mutableStateOf<String?>(null) }
+    var showSaveWallDialog by remember(route.id) { mutableStateOf(false) }
 
     // Inline Picker States (reset cleanly when switching selectionMode or route)
     var selectedRouteCandIdx by remember(route.id, detectionState.candidates) { mutableIntStateOf(0) }
@@ -299,11 +326,11 @@ private fun HoldsEditorTab(
         panOffset = clampPan(panOffset, clamped, canvasSize)
     }
 
-    // Clean up modes & zoom when entering/leaving a selection mode
     LaunchedEffect(selectionMode) {
         if (selectionMode != InlineSelectionMode.NONE) {
             isMultiDeleteMode = false
             markedForDeleteIds = emptySet()
+            draftPolygon = emptyList()
         } else {
             zoomScale = 1f
             panOffset = Offset.Zero
@@ -320,8 +347,12 @@ private fun HoldsEditorTab(
     // Fresh references for pointerInput lambdas
     val currentHolds by rememberUpdatedState(route.holds)
     val currentEditMode by rememberUpdatedState(isEditMode)
+    val currentEditTool by rememberUpdatedState(editTool)
+    val currentActiveRole by rememberUpdatedState(activeRole)
+    val currentActiveIsFeature by rememberUpdatedState(activeIsFeature)
+    val currentRingRadius by rememberUpdatedState(lastRingRadius)
+    val currentDraftPoly by rememberUpdatedState(draftPolygon)
     val currentMultiDelete by rememberUpdatedState(isMultiDeleteMode)
-    val currentFeatureWand by rememberUpdatedState(featureWandMode)
     val currentSelectionMode by rememberUpdatedState(selectionMode)
     val currentFeatures by rememberUpdatedState(detectionState.detectedFeatures)
     val currentFlashCandidates by rememberUpdatedState(flashVisibleCandidates)
@@ -451,21 +482,20 @@ private fun HoldsEditorTab(
                         selected = isEditMode,
                         onClick = {
                             isEditMode = !isEditMode
+                            draftPolygon = emptyList()
                             if (isEditMode) {
                                 isMultiDeleteMode = false
                                 markedForDeleteIds = emptySet()
-                            } else {
-                                featureWandMode = false
                             }
                         },
                         leadingIcon = {
                             Icon(
-                                if (isEditMode) Icons.Rounded.AutoFixHigh else Icons.Rounded.Visibility,
+                                if (isEditMode) Icons.Rounded.Edit else Icons.Rounded.Visibility,
                                 contentDescription = null,
                                 modifier = Modifier.size(16.dp)
                             )
                         },
-                        label = { Text(if (isEditMode) "עריכה / מטה קסם" else "מצב צפייה", fontSize = 12.sp) }
+                        label = { Text(if (isEditMode) "מצב עריכה פעיל" else "מצב צפייה", fontSize = 12.sp) }
                     )
 
                     if (route.holds.isNotEmpty()) {
@@ -474,9 +504,9 @@ private fun HoldsEditorTab(
                             onClick = {
                                 isMultiDeleteMode = !isMultiDeleteMode
                                 markedForDeleteIds = emptySet()
+                                draftPolygon = emptyList()
                                 if (isMultiDeleteMode) {
                                     isEditMode = false
-                                    featureWandMode = false
                                     selectedHoldId = null
                                 }
                             },
@@ -492,14 +522,6 @@ private fun HoldsEditorTab(
                         )
                     }
 
-                    if (isEditMode && route.imageUri != null) {
-                        FilterChip(
-                            selected = featureWandMode,
-                            onClick = { featureWandMode = !featureWandMode },
-                            label = { Text(if (featureWandMode) "מטה: פיצ׳ר גדול" else "מטה: אחיזה רגילה", fontSize = 12.sp) }
-                        )
-                    }
-
                     if (route.imageUri != null) {
                         FilterChip(
                             selected = spotlightMode,
@@ -509,6 +531,183 @@ private fun HoldsEditorTab(
                             },
                             label = { Text(if (spotlightMode) "הבלטה (אפור)" else "תמונה רגילה", fontSize = 12.sp) }
                         )
+
+                        FilterChip(
+                            selected = roleColorBorders,
+                            onClick = onToggleRoleBorders,
+                            label = { Text(if (roleColorBorders) "מסגרות Retro Flash" else "צבע פלסטיק", fontSize = 12.sp) }
+                        )
+
+                        AssistChip(
+                            onClick = { showSaveWallDialog = true },
+                            leadingIcon = {
+                                Icon(Icons.Rounded.GridView, contentDescription = null, tint = AccentCyan, modifier = Modifier.size(15.dp))
+                            },
+                            label = { Text("שמור קיר ספריי", fontSize = 12.sp) }
+                        )
+                    }
+                }
+
+                // Retro Flash Edit Toolkit (shown when Edit Mode is ON)
+                if (isEditMode) {
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = SurfaceDark),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(1.5.dp, if (editTool == EditAddTool.POLYGON) AccentAmber else AccentOrange, RoundedCornerShape(14.dp))
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            // Row 1: Add tool selector (Transparent Ring / Sharp Volume Polygon / Magic Wand)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                EditAddTool.entries.forEach { tool ->
+                                    val sel = editTool == tool
+                                    FilterChip(
+                                        selected = sel,
+                                        onClick = {
+                                            editTool = tool
+                                            draftPolygon = emptyList()
+                                            if (tool == EditAddTool.POLYGON) {
+                                                activeIsFeature = true
+                                            }
+                                        },
+                                        leadingIcon = {
+                                            Icon(
+                                                when (tool) {
+                                                    EditAddTool.RING -> Icons.Rounded.RadioButtonUnchecked
+                                                    EditAddTool.POLYGON -> Icons.Rounded.ChangeHistory
+                                                    EditAddTool.WAND -> Icons.Rounded.AutoFixHigh
+                                                },
+                                                contentDescription = null,
+                                                modifier = Modifier.size(15.dp)
+                                            )
+                                        },
+                                        label = {
+                                            Text(
+                                                tool.labelHe,
+                                                fontSize = 12.sp,
+                                                fontWeight = if (sel) FontWeight.Bold else FontWeight.Normal
+                                            )
+                                        }
+                                    )
+                                }
+                            }
+
+                            // Row 2: Quick Retro Flash Role Selector (Start / Hand / Foot / Finish / Feature)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                HoldRole.entries.forEach { role ->
+                                    val sel = !activeIsFeature && activeRole == role
+                                    val dotColor = roleBorderColor(role, false)
+                                    FilterChip(
+                                        selected = sel,
+                                        onClick = {
+                                            activeIsFeature = false
+                                            activeRole = role
+                                        },
+                                        leadingIcon = {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(10.dp)
+                                                    .clip(CircleShape)
+                                                    .background(dotColor)
+                                            )
+                                        },
+                                        label = { Text(role.labelHe, fontSize = 11.sp) }
+                                    )
+                                }
+                                FilterChip(
+                                    selected = activeIsFeature,
+                                    onClick = { activeIsFeature = !activeIsFeature },
+                                    leadingIcon = {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(10.dp)
+                                                .clip(CircleShape)
+                                                .background(roleBorderColor(HoldRole.HAND, true))
+                                        )
+                                    },
+                                    label = { Text("פיצ׳ר", fontSize = 11.sp) }
+                                )
+                            }
+
+                            // Row 3: Contextual controls for Ring radius OR Polygon vertex drafting
+                            when (editTool) {
+                                EditAddTool.RING -> {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text("גודל טבעת:", fontSize = 11.sp, color = TextSecondary)
+                                        Slider(
+                                            value = lastRingRadius,
+                                            onValueChange = { lastRingRadius = it },
+                                            valueRange = 0.018f..0.13f,
+                                            modifier = Modifier.weight(1f),
+                                            colors = SliderDefaults.colors(thumbColor = AccentOrange, activeTrackColor = AccentOrange)
+                                        )
+                                        Text("${(lastRingRadius * 100).toInt()}%", fontSize = 11.sp, color = AccentOrange, fontWeight = FontWeight.Bold)
+                                    }
+                                }
+                                EditAddTool.POLYGON -> {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            if (draftPolygon.isEmpty()) "הקש 3+ קודקודים סביב הפיצ׳ר" else "${draftPolygon.size} קודקודים סומנו",
+                                            fontSize = 12.sp,
+                                            color = AccentAmber,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                            if (draftPolygon.isNotEmpty()) {
+                                                TextButton(
+                                                    onClick = { draftPolygon = draftPolygon.dropLast(1) },
+                                                    contentPadding = PaddingValues(horizontal = 6.dp)
+                                                ) { Text("בטל נקודה", fontSize = 11.sp) }
+                                            }
+                                            Button(
+                                                onClick = {
+                                                    val created = onAddPolygonFeature(draftPolygon, activeRole, activeIsFeature)
+                                                    if (created != null) {
+                                                        selectedHoldId = created.id
+                                                        draftPolygon = emptyList()
+                                                    }
+                                                },
+                                                enabled = draftPolygon.size >= 3,
+                                                colors = ButtonDefaults.buttonColors(containerColor = AccentAmber),
+                                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                                            ) {
+                                                Text("סגור פוליגון", color = Color(0xFF1A0D06), fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                                            }
+                                        }
+                                    }
+                                }
+                                EditAddTool.WAND -> {
+                                    Text(
+                                        "הקש במרכז אחיזה כדי לזהות אוטומטית את הצורה האמיתית שלה (או עבור לטבעת שקופה לאחיזות קטנות).",
+                                        fontSize = 11.sp,
+                                        color = TextSecondary
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -946,7 +1145,7 @@ private fun HoldsEditorTab(
             selectionMode == InlineSelectionMode.PICK_FEATURES -> AccentAmber
             selectionMode == InlineSelectionMode.PICK_ROUTE -> AccentOrange
             isMultiDeleteMode -> DangerRed
-            isEditMode && featureWandMode -> AccentAmber
+            isEditMode && editTool == EditAddTool.POLYGON -> AccentAmber
             isEditMode -> AccentOrange
             else -> BorderSubtle
         }
@@ -972,7 +1171,7 @@ private fun HoldsEditorTab(
                             when (currentSelectionMode) {
                                 InlineSelectionMode.PICK_FLASH -> {
                                     val contourHits = currentFlashCandidates.filter { h ->
-                                        h.contour.size >= 3 && isPointInContour(nx, ny, h.contour)
+                                        isPointInSpotlightHold(nx, ny, h, canvasSize.width.toFloat(), canvasSize.height.toFloat())
                                     }
                                     val hit = contourHits.firstOrNull { !it.isWallFeature }
                                         ?: contourHits.firstOrNull()
@@ -1022,11 +1221,28 @@ private fun HoldsEditorTab(
                                 InlineSelectionMode.PICK_ROUTE -> Unit
 
                                 InlineSelectionMode.NONE -> {
-                                    val contourHits = currentHolds.filter { h ->
-                                        h.contour.size >= 3 && isPointInContour(nx, ny, h.contour)
+                                    // Polygon drafting takes priority while user is tapping volume corners
+                                    if (currentEditMode && currentEditTool == EditAddTool.POLYGON) {
+                                        val firstPt = currentDraftPoly.firstOrNull()
+                                        val closeDistPx = if (firstPt != null) {
+                                            hypot((firstPt.x - nx) * canvasSize.width, (firstPt.y - ny) * canvasSize.height)
+                                        } else Float.MAX_VALUE
+
+                                        if (currentDraftPoly.size >= 3 && closeDistPx < effHitRadius * 1.1f) {
+                                            val created = onAddPolygonFeature(currentDraftPoly, currentActiveRole, currentActiveIsFeature)
+                                            if (created != null) selectedHoldId = created.id
+                                            draftPolygon = emptyList()
+                                        } else {
+                                            draftPolygon = currentDraftPoly + NormPoint(nx, ny)
+                                        }
+                                        return@detectTapGestures
                                     }
-                                    val contourHit = contourHits.firstOrNull { !it.isWallFeature } ?: contourHits.firstOrNull()
-                                    val hit = contourHit ?: currentHolds.minByOrNull { h ->
+
+                                    val spotHits = currentHolds.filter { h ->
+                                        isPointInSpotlightHold(nx, ny, h, canvasSize.width.toFloat(), canvasSize.height.toFloat())
+                                    }
+                                    val spotHit = spotHits.firstOrNull { !it.isWallFeature } ?: spotHits.firstOrNull()
+                                    val hit = spotHit ?: currentHolds.minByOrNull { h ->
                                         hypot((h.x - nx) * canvasSize.width, (h.y - ny) * canvasSize.height)
                                     }?.takeIf { h ->
                                         hypot((h.x - nx) * canvasSize.width, (h.y - ny) * canvasSize.height) < effHitRadius
@@ -1043,16 +1259,30 @@ private fun HoldsEditorTab(
                                     } else if (hit != null) {
                                         selectedHoldId = hit.id
                                     } else if (currentEditMode) {
-                                        onAddHoldSmart(nx, ny, currentFeatureWand) { created ->
-                                            if (created != null) {
+                                        when (currentEditTool) {
+                                            EditAddTool.RING -> {
+                                                val created = onAddRingHold(
+                                                    nx, ny,
+                                                    currentRingRadius,
+                                                    currentActiveRole,
+                                                    currentActiveIsFeature
+                                                )
                                                 selectedHoldId = created.id
-                                            } else {
-                                                Toast.makeText(
-                                                    context,
-                                                    "לא זוהתה אחיזה ברורה כאן — נסה לעשות זום וללחוץ במרכז האחיזה",
-                                                    Toast.LENGTH_SHORT
-                                                ).show()
                                             }
+                                            EditAddTool.WAND -> {
+                                                onAddHoldSmart(nx, ny, currentActiveRole, currentActiveIsFeature) { created ->
+                                                    if (created != null) {
+                                                        selectedHoldId = created.id
+                                                    } else {
+                                                        Toast.makeText(
+                                                            context,
+                                                            "לא זוהתה אחיזה ברורה כאן — נסה כלי 'טבעת שקופה' או זום למרכז האחיזה",
+                                                            Toast.LENGTH_SHORT
+                                                        ).show()
+                                                    }
+                                                }
+                                            }
+                                            EditAddTool.POLYGON -> Unit
                                         }
                                     } else {
                                         selectedHoldId = null
@@ -1090,7 +1320,7 @@ private fun HoldsEditorTab(
                                 InlineSelectionMode.NONE -> {
                                     if (currentMultiDelete) return@detectTapGestures
                                     val existing = currentHolds.firstOrNull { h ->
-                                        h.contour.size >= 3 && isPointInContour(nx, ny, h.contour)
+                                        isPointInSpotlightHold(nx, ny, h, canvasSize.width.toFloat(), canvasSize.height.toFloat())
                                     } ?: currentHolds.minByOrNull { h ->
                                         hypot((h.x - nx) * canvasSize.width, (h.y - ny) * canvasSize.height)
                                     }?.takeIf { h ->
@@ -1100,18 +1330,15 @@ private fun HoldsEditorTab(
                                         selectedHoldId = existing.id
                                         isEditMode = true
                                     } else {
-                                        onAddHoldSmart(nx, ny, currentFeatureWand) { created ->
-                                            if (created != null) {
-                                                selectedHoldId = created.id
-                                                isEditMode = true
-                                            } else {
-                                                Toast.makeText(
-                                                    context,
-                                                    "לא זוהתה אחיזה ברורה כאן — לחץ במרכז האחיזה",
-                                                    Toast.LENGTH_SHORT
-                                                ).show()
-                                            }
-                                        }
+                                        // Long-press in View mode opens Edit & immediately adds a clean Retro Flash Ring!
+                                        val created = onAddRingHold(
+                                            nx, ny,
+                                            currentRingRadius,
+                                            currentActiveRole,
+                                            currentActiveIsFeature
+                                        )
+                                        selectedHoldId = created.id
+                                        isEditMode = true
                                     }
                                 }
                             }
@@ -1159,8 +1386,9 @@ private fun HoldsEditorTab(
                         val down = awaitFirstDown(requireUnconsumed = false)
                         if (currentZoom > 1.01f) return@awaitEachGesture
                         val (nx, ny) = screenTapToNorm(down.position) ?: return@awaitEachGesture
+                        // Allow dragging both template holds AND Retro Flash Ring holds!
                         val hit = currentHolds
-                            .filter { it.contour.isEmpty() }
+                            .filter { it.contour.isEmpty() || it.isRing }
                             .minByOrNull { h ->
                                 hypot((h.x - nx) * canvasSize.width, (h.y - ny) * canvasSize.height)
                             }?.takeIf { h ->
@@ -1207,7 +1435,8 @@ private fun HoldsEditorTab(
                             selectedHoldId = null,
                             spotlightMode = true,
                             showStepBadges = true,
-                            bgDimFactor = 0.42f
+                            bgDimFactor = 0.40f,
+                            roleColorBorders = roleColorBorders
                         )
                     }
 
@@ -1240,7 +1469,9 @@ private fun HoldsEditorTab(
                             spotlightMode = spotlightMode,
                             showStepBadges = isEditMode || isMultiDeleteMode,
                             bgDimFactor = bgDimFactor,
-                            markedForDeleteIds = if (isMultiDeleteMode) markedForDeleteIds else emptySet()
+                            roleColorBorders = roleColorBorders,
+                            markedForDeleteIds = if (isMultiDeleteMode) markedForDeleteIds else emptySet(),
+                            draftPolygonVertices = if (isEditMode && editTool == EditAddTool.POLYGON) draftPolygon else emptyList()
                         )
                     }
                 }
@@ -1293,7 +1524,7 @@ private fun HoldsEditorTab(
         if (selectionMode == InlineSelectionMode.NONE &&
             route.imageUri != null &&
             spotlightMode &&
-            route.holds.any { it.contour.size >= 3 }
+            route.holds.any { it.contour.size >= 3 || it.isRing }
         ) {
             Row(
                 modifier = Modifier
@@ -1335,10 +1566,12 @@ private fun HoldsEditorTab(
                 ) {
                     Text(
                         text = when {
-                            route.imageUri != null && isEditMode && featureWandMode ->
-                                "מטה פיצ׳רים פעיל: עשה זום אם צריך והקש במרכז ווליום/פיצ׳ר עץ כדי לחלץ ולהבליט אותו."
+                            route.imageUri != null && isEditMode && editTool == EditAddTool.POLYGON ->
+                                "שרטוט פוליגון פיצ׳ר: הקש 3+ קודקודים סביב ווליום הקיר ולחץ 'סגור פוליגון' (או על הנקודה הירוקה הראשונה)."
+                            route.imageUri != null && isEditMode && editTool == EditAddTool.RING ->
+                                "טבעת שקופה (Retro Flash): הקש על כל אחיזה להבלטה מיידית בצבע התפקיד הנבחר, או גרור טבעת קיימת להזזה."
                             route.imageUri != null && isEditMode ->
-                                "מטה קסם פעיל: הקש על אחיזה (אפשר עם זום אין לאחיזות קטנות) כדי לחלץ את צורתה האמיתית, או בחר אחיזה לעריכה."
+                                "מטה קסם פעיל: הקש במרכז אחיזה לחילוץ צורה אוטומטי, או עבור ל'טבעת שקופה' לאחיזות קטנות/שחורות."
                             route.imageUri != null ->
                                 "מצב צפייה: הקש על אחיזה לקריאת הערת Beta. אפשר לעשות זום עם שתי אצבעות או כפתורי הזום בפינת התמונה."
                             isEditMode ->
@@ -1372,6 +1605,48 @@ private fun HoldsEditorTab(
         )
     }
 
+    // Save Spray Wall Dialog
+    if (showSaveWallDialog && route.imageUri != null) {
+        var wallName by remember(route.id) { mutableStateOf(route.name) }
+        AlertDialog(
+            onDismissRequest = { showSaveWallDialog = false },
+            containerColor = SurfaceDark,
+            title = { Text("שמירה כקיר ספריי / תבנית", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "הקיר והאחיזות שממופות עליו יישמרו כדי שתוכל לבנות עליו מסלולים חדשים במהירות בלחיצה על אחיזות.",
+                        fontSize = 12.sp,
+                        color = TextSecondary
+                    )
+                    OutlinedTextField(
+                        value = wallName,
+                        onValueChange = { wallName = it },
+                        label = { Text("שם הקיר (למשל: קיר ספריי 30°)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showSaveWallDialog = false
+                        onSaveRouteAsWall(wallName) { count ->
+                            Toast.makeText(context, "הקיר נשמר בהצלחה עם $count אחיזות!", Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentOrange)
+                ) {
+                    Text("שמור קיר", color = Color(0xFF1A0D06), fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showSaveWallDialog = false }) { Text("ביטול") }
+            }
+        )
+    }
+
     // Crop dialog for editing/trimming the already-attached wall photo
     val existingImgStr = route.imageUri
     if (showCropExistingDialog && existingImgStr != null) {
@@ -1402,6 +1677,7 @@ private fun HoldDetailCard(
     onDelete: () -> Unit
 ) {
     val isRealContour = hold.contour.size >= 3
+    val isRingHold = hold.isRing
     Card(
         colors = CardDefaults.cardColors(containerColor = SurfaceDark),
         shape = RoundedCornerShape(16.dp),
@@ -1427,7 +1703,8 @@ private fun HoldDetailCard(
                     )
                     Text(
                         when {
-                            isRealContour && hold.isWallFeature -> "פיצ׳ר / ווליום קיר (${hold.contour.size} נקודות)"
+                            isRingHold -> "טבעת שקופה (Retro Flash) • גרור להזזה"
+                            isRealContour && hold.isWallFeature -> "פיצ׳ר / ווליום קיר (${hold.contour.size} קודקודים)"
                             isRealContour -> "מתאר אמיתי מהתמונה (${hold.contour.size} נקודות)"
                             else -> "קואורדינטות מנורמלות: X=${String.format(Locale.US, "%.2f", hold.x)}, Y=${String.format(Locale.US, "%.2f", hold.y)}"
                         },
@@ -1543,7 +1820,15 @@ private fun HoldDetailCard(
                     }
                 }
 
-                if (!isRealContour) {
+                if (isRingHold) {
+                    Text("גודל טבעת: ${(hold.ringRadius * 100).toInt()}%", fontSize = 12.sp, color = AccentOrange)
+                    Slider(
+                        value = hold.ringRadius.coerceIn(0.016f, 0.18f),
+                        onValueChange = { onUpdate(hold.copy(ringRadius = it)) },
+                        valueRange = 0.016f..0.18f,
+                        colors = SliderDefaults.colors(thumbColor = AccentOrange, activeTrackColor = AccentOrange)
+                    )
+                } else if (!isRealContour) {
                     Text("סיבוב תבליט: ${hold.rotationDeg.toInt()}°", fontSize = 12.sp, color = TextSecondary)
                     Slider(
                         value = hold.rotationDeg,

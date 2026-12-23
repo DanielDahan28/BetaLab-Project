@@ -85,6 +85,7 @@ fun BetaLabApp(vm: BetaLabViewModel = viewModel()) {
             when (currentTab) {
                 0 -> RoutesScreen(
                     routes = db.routes,
+                    savedWalls = db.savedWalls,
                     selectedRouteId = selectedRoute?.id,
                     loadPreviewBitmap = vm::loadPreviewBitmap,
                     onSelectAndOpenRoute = { id ->
@@ -110,6 +111,12 @@ fun BetaLabApp(vm: BetaLabViewModel = viewModel()) {
                             }
                         }
                     },
+                    onCreateRouteFromWall = { wallId, name, grade, date, status, notes ->
+                        vm.createRouteFromSavedWall(wallId, name, grade, date, status, notes) {
+                            currentTab = 1
+                        }
+                    },
+                    onDeleteSavedWall = vm::deleteSavedWall,
                     onDeleteRoute = vm::deleteRoute
                 )
                 1 -> SimulationScreen(
@@ -118,6 +125,9 @@ fun BetaLabApp(vm: BetaLabViewModel = viewModel()) {
                     loadWallBitmap = vm::loadWallBitmap,
                     loadPreviewBitmap = vm::loadPreviewBitmap,
                     onAddHoldSmart = vm::addHoldSmart,
+                    onAddRingHold = vm::addRingHold,
+                    onAddPolygonFeature = vm::addPolygonFeature,
+                    onSaveRouteAsWall = vm::saveRouteAsWall,
                     onUpdateHold = vm::updateHold,
                     onDeleteHold = vm::deleteHold,
                     onDeleteHolds = vm::deleteHolds,

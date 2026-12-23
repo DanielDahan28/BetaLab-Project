@@ -46,10 +46,26 @@ data class Hold(
     val scale: Float = 1.0f,
     val stepOrder: Int = 1,
     val note: String = "",
-    // Real pixel-segmented outline polygon in normalized 0f..1f coordinates
+    // Real pixel-segmented or manual-polygon outline in normalized 0f..1f coordinates
     val contour: List<NormPoint> = emptyList(),
-    // True when this hold is a large wall extension / wooden volume (feature)
-    val isWallFeature: Boolean = false
+    // True when this hold is a wall volume / feature
+    val isWallFeature: Boolean = false,
+    // Retro Flash transparent circular ring spotlight (normalized radius relative to min(W, H))
+    val isRing: Boolean = false,
+    val ringRadius: Float = 0.042f,
+    // True for geometric volumes/manual polygons so edges stay razor-sharp straight lines
+    val isSharpPolygon: Boolean = false
+)
+
+@Serializable
+data class SavedWall(
+    val id: String,
+    val name: String,
+    val location: String,
+    val wallAngleDeg: Int = 15,
+    val imageUri: String,
+    val holds: List<Hold> = emptyList(),
+    val createdDate: String = ""
 )
 
 data class DetectedRouteCandidate(
@@ -109,7 +125,8 @@ data class ClimberProfile(
 @Serializable
 data class BetaLabDatabase(
     val profile: ClimberProfile = ClimberProfile(),
-    val routes: List<ClimbingRoute> = emptyList()
+    val routes: List<ClimbingRoute> = emptyList(),
+    val savedWalls: List<SavedWall> = emptyList()
 )
 
 val HoldColorPalette = listOf(

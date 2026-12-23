@@ -17,6 +17,7 @@ import com.betalab.app.model.HoldShape
 import com.betalab.app.model.ImageEditParams
 import com.betalab.app.model.NormPoint
 import com.betalab.app.model.RouteStatus
+import com.betalab.app.model.SavedWall
 import com.betalab.app.vision.RouteDetector
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -238,10 +239,12 @@ class BetaLabViewModel(application: Application) : AndroidViewModel(application)
                                         y = ((pt.y - edit.top) / hSpan).coerceIn(0.002f, 0.998f)
                                     )
                                 }
+                                val scaleFactor = 1f / minOf(wSpan, hSpan).coerceAtLeast(0.15f)
                                 h.copy(
                                     x = nx.coerceIn(0.01f, 0.99f),
                                     y = ny.coerceIn(0.01f, 0.99f),
-                                    contour = newContour
+                                    contour = newContour,
+                                    ringRadius = if (h.isRing) (h.ringRadius * scaleFactor).coerceIn(0.014f, 0.22f) else h.ringRadius
                                 )
                             }
                             renumberHolds(remapped)
@@ -450,6 +453,7 @@ class BetaLabViewModel(application: Application) : AndroidViewModel(application)
         routeId: String,
         normX: Float,
         normY: Float,
+        role: HoldRole = HoldRole.HAND,
         featureMode: Boolean = false,
         onResult: (Hold?) -> Unit
     ) {
@@ -458,7 +462,7 @@ class BetaLabViewModel(application: Application) : AndroidViewModel(application)
         val imageUri = route?.imageUri
 
         if (imageUri == null) {
-            val manual = addHold(routeId, normX, normY, isFeature = featureMode)
+            val manual = addHold(routeId, normX, normY, role = role, isFeature = featureMode)
             onResult(manual)
             return
         }
@@ -466,7 +470,14 @@ class BetaLabViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch(Dispatchers.IO) {
             val bitmap = repo.loadBitmapFromUriString(imageUri, maxEdgePx = 1280)
             val detected = if (bitmap != null) {
-                val h = RouteDetector.detectHoldAtPoint(bitmap, normX, normY, nextStep, featureMode = featureMode)
+                val h = RouteDetector.detectHoldAtPoint(
+                    bitmap = bitmap,
+                    normX = normX,
+                    normY = normY,
+                    nextStepOrder = nextStep,
+                    role = role,
+                    featureMode = featureMode
+                )
                 bitmap.recycle()
                 h
             } else null
@@ -481,6 +492,157 @@ class BetaLabViewModel(application: Application) : AndroidViewModel(application)
                     onResult(null)
                 }
             }
+        }
+    }
+
+    /**
+     * Retro Flash Ring Tool: instantly places a clean transparent circular spotlight hold.
+     */
+    fun addRingHold(
+        routeId: String,
+        normX: Float,
+        normY: Float,
+        ringRadius: Float,
+        role: HoldRole,
+        isFeature: Boolean
+    ): Hold {
+        val route = _db.value.routes.firstOrNull { it.id == routeId }
+        val nextStep = (route?.holds?.maxOfOrNull { it.stepOrder } ?: 0) + 1
+        val newHold = Hold(
+            id = "ring_${UUID.randomUUID().toString().take(6)}",
+            x = normX.coerceIn(0.02f, 0.98f),
+            y = normY.coerceIn(0.02f, 0.98f),
+            role = role,
+            shape = when {
+                isFeature -> HoldShape.VOLUME
+                role == HoldRole.FOOT -> HoldShape.FOOTHOLD
+                else -> HoldShape.JUG
+            },
+            colorHex = if (isFeature) "#F97316" else "#38BDF8",
+            stepOrder = nextStep,
+            note = if (isFeature) "פיצ׳ר / ווליום קיר" else "",
+            isWallFeature = isFeature,
+            isRing = true,
+            ringRadius = ringRadius.coerceIn(0.016f, 0.18f)
+        )
+        updateRouteById(routeId, immediateSave = true) { it.copy(holds = it.holds + newHold) }
+        return newHold
+    }
+
+    /**
+     * Manual Feature Polygon Tool: creates a crisp sharp-edged wall volume from 3+ tapped vertices.
+     */
+    fun addPolygonFeature(
+        routeId: String,
+        vertices: List<NormPoint>,
+        role: HoldRole = HoldRole.HAND,
+        isFeature: Boolean = true
+    ): Hold? {
+        if (vertices.size < 3) return null
+        val route = _db.value.routes.firstOrNull { it.id == routeId }
+        val nextStep = (route?.holds?.maxOfOrNull { it.stepOrder } ?: 0) + 1
+        val cx = (vertices.sumOf { it.x.toDouble() } / vertices.size).toFloat().coerceIn(0.02f, 0.98f)
+        val cy = (vertices.sumOf { it.y.toDouble() } / vertices.size).toFloat().coerceIn(0.02f, 0.98f)
+        val newHold = Hold(
+            id = "poly_${UUID.randomUUID().toString().take(6)}",
+            x = cx,
+            y = cy,
+            role = role,
+            shape = if (isFeature) HoldShape.VOLUME else HoldShape.JUG,
+            colorHex = if (isFeature) "#F97316" else "#38BDF8",
+            stepOrder = nextStep,
+            note = if (isFeature) "פיצ׳ר / ווליום קיר" else "",
+            contour = vertices,
+            isWallFeature = isFeature,
+            isSharpPolygon = true
+        )
+        updateRouteById(routeId, immediateSave = true) { it.copy(holds = it.holds + newHold) }
+        return newHold
+    }
+
+    /**
+     * Saves the current route's photo & mapped holds as a reusable Spray Wall template.
+     * If the route currently has fewer than 3 holds, scans all holds on the wall automatically.
+     */
+    fun saveRouteAsWall(routeId: String, wallName: String, onDone: (Int) -> Unit) {
+        val route = _db.value.routes.firstOrNull { it.id == routeId } ?: return
+        val imageUri = route.imageUri ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val baseHolds = if (route.holds.size >= 4) {
+                route.holds
+            } else {
+                val bmp = repo.loadBitmapFromUriString(imageUri, maxEdgePx = 1280)
+                val detected = if (bmp != null) {
+                    val res = RouteDetector.detectAllHoldsOnWall(bmp)
+                    bmp.recycle()
+                    res
+                } else emptyList()
+                (route.holds + detected).distinctBy { "${(it.x * 40).toInt()}_${(it.y * 40).toInt()}" }
+            }
+            val savedWall = SavedWall(
+                id = "wall_${UUID.randomUUID().toString().take(8)}",
+                name = wallName.ifBlank { route.name },
+                location = route.location,
+                wallAngleDeg = route.wallAngleDeg,
+                imageUri = imageUri,
+                holds = baseHolds.mapIndexed { i, h -> h.copy(id = "wh_${i}_${UUID.randomUUID().toString().take(4)}", stepOrder = i + 1, note = "") },
+                createdDate = route.date
+            )
+            withContext(Dispatchers.Main) {
+                updateDatabase(immediateSave = true) { state ->
+                    state.copy(savedWalls = listOf(savedWall) + state.savedWalls)
+                }
+                onDone(savedWall.holds.size)
+            }
+        }
+    }
+
+    fun deleteSavedWall(wallId: String) {
+        updateDatabase(immediateSave = true) { state ->
+            state.copy(savedWalls = state.savedWalls.filterNot { it.id == wallId })
+        }
+    }
+
+    /**
+     * Creates a new route directly on a pre-mapped Saved Spray Wall and opens instant tap selection!
+     */
+    fun createRouteFromSavedWall(
+        wallId: String,
+        name: String,
+        grade: String,
+        date: String,
+        status: RouteStatus,
+        notes: String,
+        onCreated: (String) -> Unit
+    ) {
+        val wall = _db.value.savedWalls.firstOrNull { it.id == wallId } ?: return
+        val newRoute = ClimbingRoute(
+            id = "route_${UUID.randomUUID().toString().take(8)}",
+            name = name.ifBlank { "מסלול על ${wall.name}" },
+            location = wall.location,
+            grade = grade,
+            wallAngleDeg = wall.wallAngleDeg,
+            date = date,
+            status = status,
+            notes = notes,
+            imageUri = wall.imageUri,
+            videoUri = null,
+            holds = emptyList()
+        )
+        updateDatabase(immediateSave = true) { state ->
+            state.copy(routes = listOf(newRoute) + state.routes)
+        }
+        _selectedRouteId.value = newRoute.id
+        onCreated(newRoute.id)
+        if (wall.holds.isNotEmpty()) {
+            _detectionState.value = DetectionUiState(
+                isScanning = false,
+                routeId = newRoute.id,
+                selectionMode = InlineSelectionMode.PICK_FLASH,
+                allWallHolds = wall.holds
+            )
+        } else {
+            scanAllHoldsFlashMode(newRoute.id, wall.imageUri)
         }
     }
 
@@ -529,7 +691,7 @@ class BetaLabViewModel(application: Application) : AndroidViewModel(application)
         return repo.loadBitmapFromUriString(uriStr, maxEdgePx = 1500)
     }
 
-    fun addHold(routeId: String, normX: Float, normY: Float, isFeature: Boolean = false): Hold {
+    fun addHold(routeId: String, normX: Float, normY: Float, role: HoldRole = HoldRole.HAND, isFeature: Boolean = false): Hold {
         val route = _db.value.routes.firstOrNull { it.id == routeId }
         val nextStep = (route?.holds?.maxOfOrNull { it.stepOrder } ?: 0) + 1
         val defaultColor = if (isFeature) "#D97706" else (route?.holds?.lastOrNull()?.colorHex ?: "#E74C3C")
@@ -537,7 +699,7 @@ class BetaLabViewModel(application: Application) : AndroidViewModel(application)
             id = "h_${UUID.randomUUID().toString().take(6)}",
             x = normX.coerceIn(0.04f, 0.96f),
             y = normY.coerceIn(0.04f, 0.96f),
-            role = HoldRole.HAND,
+            role = role,
             shape = if (isFeature) HoldShape.VOLUME else HoldShape.JUG,
             colorHex = defaultColor,
             rotationDeg = 0f,

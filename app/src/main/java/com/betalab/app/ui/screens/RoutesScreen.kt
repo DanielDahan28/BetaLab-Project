@@ -34,6 +34,7 @@ import com.betalab.app.model.ClimbingRoute
 import com.betalab.app.model.GradeOptions
 import com.betalab.app.model.ImageEditParams
 import com.betalab.app.model.RouteStatus
+import com.betalab.app.model.SavedWall
 import com.betalab.app.ui.components.ImageCropDialog
 import com.betalab.app.ui.components.drawDefaultClimbingWall
 import com.betalab.app.ui.components.drawSculptedHold
@@ -44,6 +45,7 @@ import java.time.LocalDate
 @Composable
 fun RoutesScreen(
     routes: List<ClimbingRoute>,
+    savedWalls: List<SavedWall>,
     selectedRouteId: String?,
     loadPreviewBitmap: (Uri) -> Bitmap?,
     onSelectAndOpenRoute: (String) -> Unit,
@@ -60,6 +62,15 @@ fun RoutesScreen(
         imageEdit: ImageEditParams,
         flashAllHoldsMode: Boolean
     ) -> Unit,
+    onCreateRouteFromWall: (
+        wallId: String,
+        name: String,
+        grade: String,
+        date: String,
+        status: RouteStatus,
+        notes: String
+    ) -> Unit,
+    onDeleteSavedWall: (String) -> Unit,
     onDeleteRoute: (String) -> Unit
 ) {
     var searchQuery by remember { mutableStateOf("") }
@@ -201,8 +212,14 @@ fun RoutesScreen(
 
     if (showAddDialog) {
         AddRouteDialog(
+            savedWalls = savedWalls,
             loadPreviewBitmap = loadPreviewBitmap,
             onDismiss = { showAddDialog = false },
+            onDeleteSavedWall = onDeleteSavedWall,
+            onConfirmFromWall = { wallId, name, grade, date, status, notes ->
+                onCreateRouteFromWall(wallId, name, grade, date, status, notes)
+                showAddDialog = false
+            },
             onConfirm = { name, location, grade, angle, date, status, notes, img, vid, imgEdit, flashAllHolds ->
                 onAddRoute(name, location, grade, angle, date, status, notes, img, vid, imgEdit, flashAllHolds)
                 showAddDialog = false
@@ -401,8 +418,18 @@ private fun RouteCard(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun AddRouteDialog(
+    savedWalls: List<SavedWall>,
     loadPreviewBitmap: (Uri) -> Bitmap?,
     onDismiss: () -> Unit,
+    onDeleteSavedWall: (String) -> Unit,
+    onConfirmFromWall: (
+        wallId: String,
+        name: String,
+        grade: String,
+        date: String,
+        status: RouteStatus,
+        notes: String
+    ) -> Unit,
     onConfirm: (
         name: String,
         location: String,
@@ -423,6 +450,7 @@ private fun AddRouteDialog(
     var angle by remember { mutableStateOf(15f) }
     var status by remember { mutableStateOf(RouteStatus.PROJECT) }
     var notes by remember { mutableStateOf("") }
+    var selectedWallId by remember { mutableStateOf<String?>(null) }
     var pickedImage by remember { mutableStateOf<Uri?>(null) }
     var pickedImageEdit by remember { mutableStateOf(ImageEditParams()) }
     var showCropEditor by remember { mutableStateOf(false) }
@@ -502,6 +530,52 @@ private fun AddRouteDialog(
                     }
                 }
 
+                // Optional Spray Wall template selector (if user saved any walls)
+                if (savedWalls.isNotEmpty()) {
+                    Text("בנייה מהירה על קיר ספריי שמור:", fontSize = 12.sp, color = AccentCyan, fontWeight = FontWeight.SemiBold)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        savedWalls.forEach { wall ->
+                            val isSel = selectedWallId == wall.id
+                            FilterChip(
+                                selected = isSel,
+                                onClick = {
+                                    selectedWallId = if (isSel) null else wall.id
+                                    if (!isSel) {
+                                        pickedImage = null
+                                        if (location.isBlank()) location = wall.location
+                                    }
+                                },
+                                leadingIcon = {
+                                    Icon(Icons.Rounded.GridView, contentDescription = null, modifier = Modifier.size(14.dp))
+                                },
+                                label = { Text("${wall.name} (${wall.holds.size})", fontSize = 11.sp) }
+                            )
+                        }
+                    }
+                    if (selectedWallId != null) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("המסלול ייפתח מיד לבחירת אחיזות מהקיר השמור", fontSize = 11.sp, color = AccentCyan)
+                            TextButton(
+                                onClick = {
+                                    selectedWallId?.let(onDeleteSavedWall)
+                                    selectedWallId = null
+                                },
+                                contentPadding = PaddingValues(horizontal = 4.dp)
+                            ) { Text("מחק קיר", fontSize = 11.sp, color = DangerRed) }
+                        }
+                    }
+                }
+
+                if (selectedWallId == null) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -541,8 +615,10 @@ private fun AddRouteDialog(
                     }
                 }
 
+                }
+
                 // Opt-in Flash All-Holds mode (explicitly OFF by default)
-                if (pickedImage != null) {
+                if (selectedWallId == null && pickedImage != null) {
                     Surface(
                         color = SurfaceElevated,
                         shape = RoundedCornerShape(12.dp),
@@ -588,11 +664,20 @@ private fun AddRouteDialog(
         confirmButton = {
             Button(
                 onClick = {
-                    onConfirm(name, location, grade, angle.toInt(), today, status, notes, pickedImage, pickedVideo, pickedImageEdit, flashAllHoldsMode)
+                    val wId = selectedWallId
+                    if (wId != null) {
+                        onConfirmFromWall(wId, name, grade, today, status, notes)
+                    } else {
+                        onConfirm(name, location, grade, angle.toInt(), today, status, notes, pickedImage, pickedVideo, pickedImageEdit, flashAllHoldsMode)
+                    }
                 },
                 colors = ButtonDefaults.buttonColors(containerColor = AccentOrange)
             ) {
-                Text("שמור מסלול", color = Color(0xFF1A0D06), fontWeight = FontWeight.Bold)
+                Text(
+                    if (selectedWallId != null) "בנה על קיר שמור" else "שמור מסלול",
+                    color = Color(0xFF1A0D06),
+                    fontWeight = FontWeight.Bold
+                )
             }
         },
         dismissButton = {
