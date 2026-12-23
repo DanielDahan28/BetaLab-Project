@@ -64,6 +64,7 @@ import com.betalab.app.viewmodel.InlineSelectionMode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.util.Locale
+import kotlin.math.abs
 import kotlin.math.hypot
 
 @Composable
@@ -331,10 +332,8 @@ private fun HoldsEditorTab(
             isMultiDeleteMode = false
             markedForDeleteIds = emptySet()
             draftPolygon = emptyList()
-        } else {
-            zoomScale = 1f
-            panOffset = Offset.Zero
         }
+        // Preserve zoomScale & panOffset so the user stays zoomed in across modes!
     }
 
     val scrollState = rememberScrollState()
@@ -385,7 +384,7 @@ private fun HoldsEditorTab(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .verticalScroll(scrollState, enabled = zoomScale <= 1.01f && draggingHoldId == null)
+            .verticalScroll(scrollState, enabled = draggingHoldId == null)
             .padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
@@ -1368,9 +1367,17 @@ private fun HoldsEditorTab(
                                 val pChange = event.calculatePan()
                                 totalMove += hypot(pChange.x, pChange.y)
                                 if (totalMove > touchSlop || isPanningOrZooming) {
-                                    isPanningOrZooming = true
-                                    panOffset = clampPan(currentPan + pChange, currentZoom, canvasSize)
-                                    event.changes.forEach { it.consume() }
+                                    val nextPan = clampPan(currentPan + pChange, currentZoom, canvasSize)
+                                    val movedX = abs(nextPan.x - currentPan.x)
+                                    val movedY = abs(nextPan.y - currentPan.y)
+                                    val atVerticalPanLimit = movedY < 0.5f && abs(pChange.y) > abs(pChange.x) * 1.15f
+                                    if (atVerticalPanLimit && !isPanningOrZooming) {
+                                        // At top/bottom edge of zoomed image: hand off vertical drag to parent page scroll!
+                                    } else if (movedX > 0.5f || movedY > 0.5f) {
+                                        isPanningOrZooming = true
+                                        panOffset = nextPan
+                                        event.changes.forEach { it.consume() }
+                                    }
                                 }
                             } else if (isPanningOrZooming) {
                                 // Consume finger-up after pan/zoom so tap detector never fires a phantom tap

@@ -108,49 +108,166 @@ fun ImageCropDialog(
     val curRight by rememberUpdatedState(right)
     val curBottom by rememberUpdatedState(bottom)
 
+    val submitCrop: () -> Unit = {
+        onConfirm(
+            ImageEditParams(
+                left = left,
+                top = top,
+                right = right,
+                bottom = bottom,
+                rotationDeg = rotationDeg,
+                brightness = brightness,
+                contrast = contrast
+            ),
+            rescanAfterCrop
+        )
+    }
+
     Dialog(
         onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false)
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = true
+        )
     ) {
-        Surface(
-            modifier = Modifier.fillMaxSize(),
-            color = BgDark
-        ) {
+        Scaffold(
+            modifier = Modifier
+                .fillMaxSize()
+                .safeDrawingPadding(),
+            containerColor = BgDark,
+            topBar = {
+                Surface(color = SurfaceDark) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            IconButton(
+                                onClick = onDismiss,
+                                modifier = Modifier.size(34.dp)
+                            ) {
+                                Icon(Icons.Rounded.Close, contentDescription = "סגור", tint = TextSecondary)
+                            }
+                            Column {
+                                Text(
+                                    "עריכה וחיתוך שוליים",
+                                    fontSize = 16.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    color = TextPrimary,
+                                    maxLines = 1
+                                )
+                                Text(
+                                    "גרור פינות או צלעות לאזור המסלול",
+                                    fontSize = 11.sp,
+                                    color = TextSecondary,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                        // Pinned quick-confirm button at top too — impossible to get cut off!
+                        Button(
+                            onClick = submitCrop,
+                            enabled = displayImage != null,
+                            colors = ButtonDefaults.buttonColors(containerColor = AccentOrange),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                        ) {
+                            Icon(Icons.Rounded.Check, contentDescription = null, tint = Color(0xFF1A0D06), modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("אשר", color = Color(0xFF1A0D06), fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                        }
+                    }
+                }
+            },
+            bottomBar = {
+                Surface(
+                    color = SurfaceDark,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .navigationBarsPadding()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            val pctW = ((right - left) * 100).roundToInt()
+                            val pctH = ((bottom - top) * 100).roundToInt()
+                            Text(
+                                "אזור נבחר: $pctW% רוחב × $pctH% גובה",
+                                fontSize = 12.sp,
+                                color = AccentCyan,
+                                fontWeight = FontWeight.Medium
+                            )
+                            if (showRescanToggle) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Checkbox(
+                                        checked = rescanAfterCrop,
+                                        onCheckedChange = { rescanAfterCrop = it },
+                                        modifier = Modifier.size(24.dp)
+                                    )
+                                    Text("זהה מסלולים מחדש", fontSize = 12.sp, color = TextPrimary)
+                                }
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            if (skipLabel != null) {
+                                OutlinedButton(
+                                    onClick = { onConfirm(ImageEditParams(), rescanAfterCrop) },
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text(skipLabel, fontSize = 13.sp, maxLines = 1)
+                                }
+                            } else {
+                                OutlinedButton(
+                                    onClick = onDismiss,
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text("ביטול", fontSize = 13.sp, maxLines = 1)
+                                }
+                            }
+
+                            Button(
+                                onClick = submitCrop,
+                                enabled = displayImage != null,
+                                colors = ButtonDefaults.buttonColors(containerColor = AccentOrange),
+                                modifier = Modifier.weight(1.35f)
+                            ) {
+                                Icon(Icons.Rounded.Check, contentDescription = null, tint = Color(0xFF1A0D06), modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(confirmLabel, color = Color(0xFF1A0D06), fontWeight = FontWeight.Bold, fontSize = 14.sp, maxLines = 1)
+                            }
+                        }
+                    }
+                }
+            }
+        ) { innerPadding ->
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+                    .padding(innerPadding)
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                // Header
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Icon(Icons.Rounded.Crop, contentDescription = null, tint = AccentOrange)
-                        Column {
-                            Text(
-                                "עריכה וחיתוך שוליים",
-                                fontSize = 18.sp,
-                                fontWeight = FontWeight.ExtraBold,
-                                color = TextPrimary
-                            )
-                            Text(
-                                "גרור את הפינות או הצלעות כדי להשאיר רק את אזור המסלול",
-                                fontSize = 11.sp,
-                                color = TextSecondary
-                            )
-                        }
-                    }
-                    IconButton(onClick = onDismiss) {
-                        Icon(Icons.Rounded.Close, contentDescription = "סגור", tint = TextSecondary)
-                    }
-                }
 
                 // Quick edit tools toolbar
                 Row(
@@ -445,81 +562,6 @@ fun ImageCropDialog(
                     }
                 }
 
-                // Crop coverage telemetry + optional re-scan toggle
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    val pctW = ((right - left) * 100).roundToInt()
-                    val pctH = ((bottom - top) * 100).roundToInt()
-                    Text(
-                        "אזור נבחר: $pctW% רוחב × $pctH% גובה",
-                        fontSize = 12.sp,
-                        color = AccentCyan,
-                        fontWeight = FontWeight.Medium
-                    )
-                    if (showRescanToggle) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            Checkbox(
-                                checked = rescanAfterCrop,
-                                onCheckedChange = { rescanAfterCrop = it },
-                                modifier = Modifier.size(24.dp)
-                            )
-                            Text("זהה מסלולים מחדש", fontSize = 12.sp, color = TextPrimary)
-                        }
-                    }
-                }
-
-                // Bottom action buttons
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    if (skipLabel != null) {
-                        OutlinedButton(
-                            onClick = { onConfirm(ImageEditParams(), rescanAfterCrop) },
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Text(skipLabel, fontSize = 13.sp)
-                        }
-                    } else {
-                        OutlinedButton(
-                            onClick = onDismiss,
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Text("ביטול", fontSize = 13.sp)
-                        }
-                    }
-
-                    Button(
-                        onClick = {
-                            onConfirm(
-                                ImageEditParams(
-                                    left = left,
-                                    top = top,
-                                    right = right,
-                                    bottom = bottom,
-                                    rotationDeg = rotationDeg,
-                                    brightness = brightness,
-                                    contrast = contrast
-                                ),
-                                rescanAfterCrop
-                            )
-                        },
-                        enabled = displayImage != null,
-                        colors = ButtonDefaults.buttonColors(containerColor = AccentOrange),
-                        modifier = Modifier.weight(1.3f)
-                    ) {
-                        Icon(Icons.Rounded.Check, contentDescription = null, tint = Color(0xFF1A0D06), modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text(confirmLabel, color = Color(0xFF1A0D06), fontWeight = FontWeight.Bold, fontSize = 14.sp)
-                    }
-                }
             }
         }
     }
